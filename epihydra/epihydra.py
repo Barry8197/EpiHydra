@@ -508,23 +508,22 @@ def load_backbone(model_file, vocab, pretrain_config):
 
 class AttentionPoolingHead(nn.Module):
     """
-    Multi-query cross-attention pooling over the full CpG sequence.
+    Cross-attention pooling head for one clock.
 
-    Multiple learned query vectors attend over all non-padded CpG
-    representations.  Their outputs are mean-pooled and passed through
-    a deeper MLP to produce a scalar age prediction in [0, 1].
-
-    Using n_queries > 1 allows the head to simultaneously attend to different
-    biologically relevant CpG regions (e.g. one query may specialise on
-    tissue-specific sites, another on housekeeping loci).
+    `n_queries` learned query vectors attend over the backbone's CpG token
+    representations, ignoring positions where `key_padding_mask` is True
+    (padding and missing CpGs). The attended vectors are averaged over
+    queries, batch-normalised, and mapped to a scalar by a two-layer MLP
+    (embed_dim -> embed_dim // 2 -> 1, GELU). The output is unbounded.
 
     Parameters
     ----------
     embed_dim : int   — must match backbone layer_size
     num_heads : int   — must divide embed_dim
     dropout   : float
-    n_queries : int   — number of learned query vectors (default 4)
+    n_queries : int   — learned query vectors (models in the paper: 1)
     """
+
 
     def __init__(self, embed_dim, num_heads=4, dropout=0.1, n_queries=4):
         super().__init__()
