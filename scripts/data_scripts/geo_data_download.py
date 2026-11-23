@@ -17,7 +17,6 @@ import gzip
 import pickle
 import traceback
 import subprocess
-import gzip
 from pathlib import Path
 
 import numpy as np
@@ -34,10 +33,7 @@ from urllib3.util.retry import Retry
 
 # List every GSE accession you want to fetch/process here.
 GSE_LIST = [
-    "GSE41037",
-    "GSE40279",
     "GSE42861",
-    "GSE27097",
 ]
 
 RAW_DIR = Path("/work/gr-fe/bryan/EpiHydra/data/01_raw")
@@ -441,13 +437,69 @@ def parse_expression_matrix(filepath: Path) -> pd.DataFrame:
     return pd.read_csv(filepath, sep="\t", comment="!", index_col=0, compression="gzip")
 
 
+# Characteristic names that hold a chronological age. The trailing boundary
+# stops this matching derived fields whose names merely begin with "age",
+# such as "ageaccelerationresidual" or "ageaccelerationvscontrols". Names
+# that merely contain "age" elsewhere, such as "dnamage", never match since
+# the pattern is anchored at the start.
+AGE_FIELD_RE = re.compile(r"^age($|[\s_\-(.:])", re.IGNORECASE)
+
+# Value of a numeric characteristic, allowing a sign and exponent.
+NUMBER_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def normalise_field_name(name: str) -> str:
+    """Turn a characteristic label into a plain lower-case key."""
+    name = name.strip().strip('"').lower()
+    name = re.sub(r"[^a-z0-9]+", "_", name)
+    return name.strip("_")
+
+
+def parse_age_value(text: str, field: str) -> float:
+    """Return an age in years, converting months, weeks and days.
+
+    Returns NaN when no number is present, which covers entries such as
+    "age: NA" or a blank field.
+    """
+    match = NUMBER_RE.search(text)
+    if not match:
+        return float("nan")
+    value = float(match.group(0))
+    if re.search(r"\bmonth", field, re.IGNORECASE):
+        return round(value / 12, 3)
+    if re.search(r"\bweek", field, re.IGNORECASE):
+        return round(value / 52, 3)
+    if re.search(r"\bday", field, re.IGNORECASE):
+        return round(value / 365, 3)
+    return value
+
+
+def split_characteristic(entry: str):
+    """Split one sample's "name: value" entry into (name, value).
+
+    Returns (None, raw) when the entry carries no name, which happens when a
+    sample's field is blank or malformed.
+    """
+    entry = entry.strip().strip('"').strip()
+    if ":" not in entry:
+        return None, entry
+    name, value = entry.split(":", 1)
+    return name.strip(), value.strip()
+
+
 def parse_metadata(filepath: Path) -> dict:
     """Parse the '!'-prefixed metadata header lines into a flat dict.
 
-    Sample_characteristics_ch1 lines are special-cased: the key is derived
-    from the characteristic name (e.g. 'age', 'gender', 'tissue') rather
-    than the literal 'Sample_characteristics_ch1' label, and values for all
-    samples are joined with double spaces.
+    Ordinary header lines are kept as raw tab-joined strings. Each
+    Sample_characteristics_ch1 line is stored instead as a list with one
+    entry per sample, keyed by that line's own characteristic name, so a
+    series carrying several characteristics (age, gender, hivstatus,
+    dnamage, and so on) keeps them all rather than collapsing them onto one
+    key. Age fields are converted to years as floats; every other field is
+    kept as text.
+
+    A series that repeats a characteristic name across lines gets the second
+    and later ones suffixed (`age_2`), so nothing is silently overwritten.
     """
     metadata = {}
 
@@ -458,55 +510,63 @@ def parse_metadata(filepath: Path) -> dict:
             if not line.startswith("!"):
                 continue
 
-            line = line.strip().lstrip("!")
+            line = line.rstrip("\n").lstrip("!")
             parts = line.split("\t", 1)
             if len(parts) != 2:
                 continue
 
             key, value = parts
-            if key == "Sample_characteristics_ch1":
-                if 'age' in parts[1] : 
-                    key = "age"
-                    cleaned_values = []
-                    pattern = re.compile(r'(age[^:]*):\s*(\d+(?:\.\d+)?)', re.IGNORECASE)
-                    for i in parts[1].split("\t"):
-                        match = pattern.search(i)
-                        if match:
-                            key_part = match.group(1)
-                            value = float(match.group(2))
-                            if re.search(r'\bmonth', key_part, re.IGNORECASE):
-                                value = round(value / 12 , 3)
-                            elif re.search(r'\bweek', key_part, re.IGNORECASE):
-                                value = round(value / 52 , 3)
-                            elif re.search(r'\bday', key_part, re.IGNORECASE):
-                                value = round(value / 365 , 3)
-                            cleaned_values.append(str(value))
-                        else :
-                            cleaned_values.append('nan')
-                    value = "  ".join(cleaned_values)
-    
-                else : 
-                    key = parts[1].split("\t")[0].split(":")[0].split(" ")[0].strip().replace('"', "")
-                    cleaned_values = []
-                    for i in parts[1].split("\t"):
-                        piece = i.split(":", 1)
-                        # Expect "characteristic: value"; if a sample's entry
-                        # doesn't contain a colon (blank/malformed field),
-                        # fall back to the raw text instead of crashing.
-                        v = piece[1] if len(piece) == 2 else piece[0]
-                        cleaned_values.append(v.strip().replace('"', ""))
-                value = "  ".join(cleaned_values)
-            metadata[key] = value.strip('"')
+
+            if key != "Sample_characteristics_ch1":
+                metadata[key] = value.strip().strip('"')
+                continue
+
+            entries = [split_characteristic(e) for e in value.split("\t")]
+
+            # Name the line after the first sample that actually carries a
+            # label; some series leave the first few samples blank.
+            field = next((name for name, _ in entries if name), None)
+            if field is None:
+                continue
+            field_key = normalise_field_name(field)
+
+            if AGE_FIELD_RE.match(field):
+                values = [
+                    parse_age_value(raw, name or field)
+                    for name, raw in entries
+                ]
+            else:
+                values = [raw for _, raw in entries]
+
+            if field_key in metadata:
+                suffix = 2
+                while f"{field_key}_{suffix}" in metadata:
+                    suffix += 1
+                field_key = f"{field_key}_{suffix}"
+
+            metadata[field_key] = values
 
     return metadata
 
 
-def build_meta_df(metadata: dict) -> pd.DataFrame:
-    """Build the sample-level metadata DataFrame, mirroring the notebook logic.
+# Sample-level characteristics copied into the metadata table, with the type
+# each is cast to. Add a row here to pull another field through.
+META_FIELDS = (
+    ("age", np.float32),
+    ("gender", str),
+    ("sex", str),
+    ("tissue", str),
+    ("disease_state", str),
+    ("smoking_status", str),
+)
 
-    Only pulls fields that are commonly present. If a dataset lacks one of
-    'age'/'gender'/'tissue', that column is skipped with a warning rather
-    than raising, so the script degrades gracefully across differing GSEs.
+
+def build_meta_df(metadata: dict) -> pd.DataFrame:
+    """Build the sample-level metadata DataFrame.
+
+    Only pulls fields that are present. A field the series does not carry is
+    skipped with a note rather than raising, so the script degrades
+    gracefully across differing GSEs.
     """
     idx = [i.replace('"', "") for i in metadata["Sample_geo_accession"].split("\t")]
     organism = [i.replace('"', "") for i in metadata["Sample_organism_ch1"].split("\t")]
@@ -518,18 +578,44 @@ def build_meta_df(metadata: dict) -> pd.DataFrame:
         "platform": platform,
     }
 
-    for field, caster in (("age", np.float32), ("gender", str), ("tissue", str)):
-        if field in metadata:
-            values = metadata[field].split("  ")
-            try:
-                data[field] = [caster(v) for v in values]
-            except ValueError:
-                # Fall back to raw strings if casting (e.g. int(age)) fails
-                data[field] = values
-        else:
+    for field, caster in META_FIELDS:
+        if field not in metadata:
             print(f"  note: metadata field '{field}' not found, skipping column.")
+            continue
 
-    return pd.DataFrame(data)
+        values = metadata[field]
+        if not isinstance(values, list):
+            # A non-characteristic header line that happens to share the name.
+            values = values.split("\t")
+
+        if len(values) != len(idx):
+            print(
+                f"  warning: field '{field}' has {len(values)} values for "
+                f"{len(idx)} samples, skipping column."
+            )
+            continue
+
+        try:
+            data[field] = [caster(v) for v in values]
+        except (ValueError, TypeError):
+            # Fall back to raw values if casting fails.
+            data[field] = values
+
+    meta = pd.DataFrame(data)
+
+    for field, _ in META_FIELDS:
+        if field in meta.columns and meta[field].dtype == object:
+            meta[field] = meta[field].str.strip()
+
+    if "age" in meta.columns:
+        n_missing = int(meta["age"].isna().sum())
+        if n_missing:
+            print(f"  note: age missing for {n_missing} of {len(meta)} samples.")
+
+    characteristics = [k for k, v in metadata.items() if isinstance(v, list)]
+    print(f"  characteristics found: {', '.join(characteristics)}")
+
+    return meta
 
 
 def impute_missing_median(expr: pd.DataFrame) -> pd.DataFrame:
@@ -630,7 +716,7 @@ def process_gse(gse: str) -> None:
         expr = df.loc[:, meta["ID"]]
 
     # Existing processing
-    expr = impute_missing_median(expr)
+    #expr = impute_missing_median(expr)
 
     processed_filepath.parent.mkdir(parents=True, exist_ok=True)
 

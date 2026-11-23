@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 DATADIR = Path('/work/gr-fe/bryan/EpiHydra/data')
-GSE = 'GSE179325'
+GSE = 'GSE213478'
 
 # Find the gz file
 gz_file = next(f for f in os.listdir(DATADIR / '01_raw' / GSE) if f.endswith('.gz') and 'series_matrix' not in f)
@@ -15,6 +15,7 @@ parquet_path = DATADIR / '01_raw' / GSE / gz_file.replace('.csv.gz', '.parquet')
 # Determine separator 
 separator_overrides = {
     'GSE157131': ' ',
+    'GSE213478': ',',
 }
 separator = separator_overrides.get(GSE, ',' if '.csv' in gz_file else '\t')
 

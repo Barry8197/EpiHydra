@@ -90,7 +90,7 @@ MASK_MODES = ("uniform", "low_variance", "high_variance")
 
 # Default per-sample strategy probabilities used by both dataset classes.
 # Override via mask_weights= at construction time or from the CLI.
-DEFAULT_MASK_WEIGHTS = {"uniform": 0.9, "low_variance": 0.0, "high_variance": 0.1}
+DEFAULT_MASK_WEIGHTS = {"uniform": 0.7, "low_variance": 0.0, "high_variance": 0.3}
 
 
 def precompute_cpg_ranks(train_df):
