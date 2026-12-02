@@ -23,8 +23,9 @@ Layout
 
 import pickle
 from pathlib import Path
-
+import time
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -39,7 +40,7 @@ from matplotlib.patches import Patch
 from scipy import stats
 
 
-from epihydra import AgePredictor, MultiClockPredictor, load_backbone
+from epihydra import AgePredictor, MultiClockPredictor, load_backbone, LinearProbeHead
 
 DEFAULT_CLOCK = "age"
 CKPT_NAME     = "best_model.pt"
@@ -196,7 +197,7 @@ def _build_backbone(model_path, vocab, pretrain_config, device, lora_config=None
 
 def build_age_model(model_path, vocab, pretrain_config, device, *,
                     ckpt, head_path=None, clock=DEFAULT_CLOCK,
-                    num_heads=4, dropout=0.1):
+                    num_heads=4, dropout=0.1, head_type = 'attention'):
     """
     Trained single-clock AgePredictor for inference.
 
@@ -215,6 +216,13 @@ def build_age_model(model_path, vocab, pretrain_config, device, *,
         dropout   = dropout,
     ).to(device)
 
+    if head_type == 'attention' :
+        pass
+    elif head_type == 'probe' : 
+        model.head = LinearProbeHead(pretrain_config["layer_size"]).to(device)
+    else:
+        raise ValueError(f"Unsupported head_type: {head_type}")
+
     model.load_state_dict(load_clock_state(ckpt, head_path, clock, device))
     model.eval()
     return model
@@ -222,7 +230,7 @@ def build_age_model(model_path, vocab, pretrain_config, device, *,
 
 def build_multiclock_model(model_path, vocab, pretrain_config, device, *,
                            ckpt, head_path, clock_names,
-                           num_heads=4, dropout=0.1):
+                           num_heads=4, dropout=0.1 , head_type = 'attention'):
     """
     Trained MultiClockPredictor for inference.
 
@@ -255,6 +263,14 @@ def build_multiclock_model(model_path, vocab, pretrain_config, device, *,
 
     # ── Heads ────────────────────────────────────────────────────────────────
     for name in clock_names:
+
+        if head_type == 'attention' :
+            pass
+        elif head_type == 'probe' : 
+            model.heads[name] = LinearProbeHead(pretrain_config["layer_size"]).to(device)
+        else:
+            raise ValueError(f"Unsupported head_type: {head_type}")
+
         head_state, meta = load_head_weights(name, ckpt, head_path)
         model.heads[name].load_state_dict(head_state)
 
@@ -310,26 +326,39 @@ def _apply_masking(gene_ids, values, pad_id, frac=0.0, remove_ids=None):
     return values
 
 
+
+
+def _sync(device):                                                   # NEW
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
 @torch.no_grad()
 def predict_multiclock(model, loader, scalers, device, clock_names,
-                        mask_frac=0.0, remove_ids=None, seed=None, impute_ref=None):
+                        mask_frac=0.0, remove_ids=None, seed=None, impute_ref=None,
+                        max_samples=None, return_time=False):
     """
     One backbone forward pass per batch, fanned out to every clock head.
 
     Parameters
     ----------
-    loader     : unshuffled DataLoader (see ordered_loader)
-    mask_frac  : extra fraction of observed CpGs to mask (missing-feature tests)
-    seed       : torch seed for the extra masking, so fractions are comparable
-    impute_ref : optional tensor from reference_by_token(). If given, every missing
-                 CpG (masked -1 or originally missing -2) is replaced by its
-                 reference beta before the forward pass, i.e. the same per-CpG
-                 imputation the linear clocks receive. CpGs without a reference
-                 value stay missing.
+    loader      : unshuffled DataLoader (see ordered_loader)
+    clock_names : heads to run; may contain duplicates (e.g. for timing), in which
+                  case every entry is passed to the model but each clock appears
+                  only once in the output
+    mask_frac   : extra fraction of observed CpGs to mask (missing-feature tests)
+    seed        : torch seed for the extra masking, so fractions are comparable
+    impute_ref  : optional tensor from reference_by_token(). If given, every missing
+                  CpG (masked -1 or originally missing -2) is replaced by its
+                  reference beta before the forward pass, i.e. the same per-CpG
+                  imputation the linear clocks receive. CpGs without a reference
+                  value stay missing.
+    max_samples : stop after this many samples (last batch is truncated)
+    return_time : if True, return (df, {"forward": s, "total": s, "n": n})
 
     Returns
     -------
-    DataFrame indexed by sample ID with '<clock>_pred' / '<clock>_true' columns.
+    DataFrame indexed by sample ID with '<clock>_pred' / '<clock>_true' columns,
+    or (DataFrame, timing dict) if return_time=True.
     """
     model.eval()
     if seed is not None:
@@ -337,11 +366,21 @@ def predict_multiclock(model, loader, scalers, device, clock_names,
     if remove_ids is not None:
         remove_ids = torch.as_tensor(remove_ids, dtype=torch.long, device=device)
 
-    preds  = {n: [] for n in clock_names}
-    truths = {n: [] for n in clock_names}
+    unique_names = list(dict.fromkeys(clock_names))      # order-preserving dedupe
+    preds  = {n: [] for n in unique_names}
+    truths = {n: [] for n in unique_names}
 
     batch_ids = []
+    n_seen, fwd_time = 0, 0.0
+    _sync(device); t_start = time.perf_counter()
+
     for gene_ids, _, target_vals, ages, _, _, ids in loader:
+        if max_samples is not None and n_seen + len(ids) > max_samples:
+            r = max_samples - n_seen
+            gene_ids, target_vals, ids = gene_ids[:r], target_vals[:r], ids[:r]
+            ages = {k: v[:r] for k, v in ages.items()}
+        n_seen += len(ids)
+
         batch_ids.extend(ids)
         gene_ids = gene_ids.to(device)
         values   = _apply_masking(gene_ids, target_vals.to(device), model.pad_id,
@@ -353,19 +392,61 @@ def predict_multiclock(model, loader, scalers, device, clock_names,
             missing[:, 0] = False                                # never touch <cls>
             values  = torch.where(missing & ~torch.isnan(fill), fill, values)
 
+        _sync(device); t_fwd = time.perf_counter()
         with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
-            out = model(gene_ids, values, clock_names=clock_names)
+            out = model(gene_ids, values, clock_names=clock_names)   # full list: every head runs
+        _sync(device); fwd_time += time.perf_counter() - t_fwd
 
-        for name in clock_names:
+        for name in unique_names:
             p = out[name].float().cpu().numpy().reshape(-1, 1)
             preds[name].append(scalers[name].inverse_transform(p).ravel())
             truths[name].append(ages[name].numpy())
 
+        if max_samples is not None and n_seen >= max_samples:
+            break
+
+    _sync(device); total_time = time.perf_counter() - t_start
+
     columns = {}
-    for name in clock_names:
+    for name in unique_names:
         columns[f"{name}_pred"] = np.concatenate(preds[name])
         columns[f"{name}_true"] = np.concatenate(truths[name])
-    return pd.DataFrame(columns, index=pd.Index(batch_ids, name="ID"))
+    df = pd.DataFrame(columns, index=pd.Index(batch_ids, name="ID"))
+
+    if return_time:
+        return df, {"forward": fwd_time, "total": total_time, "n": n_seen}
+    return df
+
+
+def benchmark_multiclock(model, loader, scalers, device, clock_names,
+                         n_heads=(1, 2, 3, 4),
+                         n_samples=(1, 10, 50, 100, 250, 500, 1000),
+                         repeats=5, warmup=2, **predict_kwargs):
+    """Time predict_multiclock over head counts x sample counts.
+    Returns one row per (heads, samples) with median/min times and throughput."""
+    rows = []
+    for k in n_heads:
+        heads = clock_names[:k]
+        for n in n_samples:
+            for _ in range(warmup):            # CUDA init, cuDNN autotune, caches
+                predict_multiclock(model, loader, scalers, device, heads,
+                                   max_samples=n, **predict_kwargs)
+            fwd, tot = [], []
+            for _ in range(repeats):
+                _, t = predict_multiclock(model, loader, scalers, device, heads,
+                                          max_samples=n, return_time=True,
+                                          **predict_kwargs)
+                fwd.append(t["forward"]); tot.append(t["total"])
+            n_actual = t["n"]                  # may be < n if the dataset is smaller
+            rows.append({
+                "heads": k, "samples": n_actual,
+                "forward_median_s": np.median(fwd), "forward_min_s": np.min(fwd),
+                "total_median_s":   np.median(tot), "total_min_s":   np.min(tot),
+                "samples_per_s":    n_actual / np.median(tot),
+            })
+            print(f"heads={k} samples={n_actual:5d}  "
+                  f"fwd={np.median(fwd)*1e3:8.2f} ms  total={np.median(tot)*1e3:8.2f} ms")
+    return pd.DataFrame(rows)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -645,33 +726,44 @@ def rank_cpgs(df, strategy="low_variance"):
 # Typographic / style constants matching Nature Medicine figure conventions
 _NM_RC = {
     "font.family"        : "sans-serif",
-    "font.sans-serif"    : ["Arial", "Helvetica", "DejaVu Sans"],
-    "font.size"          : 7,
-    "axes.titlesize"     : 8,
-    "axes.labelsize"     : 7,
-    "xtick.labelsize"    : 6,
-    "ytick.labelsize"    : 6,
-    "legend.fontsize"    : 6,
-    "axes.linewidth"     : 0.75,
-    "xtick.major.width"  : 0.75,
-    "ytick.major.width"  : 0.75,
-    "xtick.major.size"   : 3,
-    "ytick.major.size"   : 3,
-    "lines.linewidth"    : 1.0,
+    "font.sans-serif"    : ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"],
+    "font.size"          : 6,
+    "axes.titlesize"     : 6.5,
+    "axes.titleweight"   : "bold",
+    "axes.labelsize"     : 6,
+    "xtick.labelsize"    : 5.5,
+    "ytick.labelsize"    : 5.5,
+    "legend.fontsize"    : 5.5,
+    "axes.linewidth"     : 0.5,
+    "xtick.major.width"  : 0.5,
+    "ytick.major.width"  : 0.5,
+    "xtick.major.size"   : 2,
+    "ytick.major.size"   : 2,
+    "lines.linewidth"    : 0.8,
     "axes.spines.top"    : False,
     "axes.spines.right"  : False,
+    "svg.fonttype"       : "none",   # text stays editable in the SVG
+    "pdf.fonttype"       : 42,
     "figure.dpi"         : 300,
-    "savefig.dpi"        : 300,
+    "savefig.dpi"        : 600,      # resolution of the rasterised dots only
     "savefig.bbox"       : "tight",
     "savefig.pad_inches" : 0.02,
 }
-_MM = 1 / 25.4                    # mm → inches (NM single column = 89 mm)
+_MM = 1 / 25.4
 
+# Panel geometry (mm), identical to fig2.py: every scatter has 42 × 42 mm axes
+_PANEL_MM  = 60      # one panel slot (180 mm page / 3)
+_AX_MM     = 42
+_LEFT_MM   = 14
+_BOTTOM_MM = 12
+
+# Colours: yours, unchanged
 _SCATTER_FACE = "#2166AC"
-_SCATTER_EDGE = "#1a1a1a"
 _IDENTITY_COL = "#D6604D"
 _REG_COL      = "#4D4D4D"
 
+# Dot style matching fig2.py
+_SCATTER_KW = dict(s=1.6, lw=0, alpha=0.35, rasterized=True)
 
 def _clean(name):
     """Readable label from a clock column name."""
@@ -736,53 +828,98 @@ def _scatter_panel(ax, true, pred, xlabel, ylabel, title,
 
 # ── Scatter plots ────────────────────────────────────────────────────────────
 
+def _panel_figure(n_panels=1):
+    """Figure with n square 42 mm axes in a row, at fixed mm positions."""
+    w, h = _PANEL_MM * n_panels, _PANEL_MM
+    fig = plt.figure(figsize=(w * _MM, h * _MM))
+    axes = [fig.add_axes([(_LEFT_MM + i * _PANEL_MM) / w, _BOTTOM_MM / h,
+                          _AX_MM / w, _AX_MM / h])
+            for i in range(n_panels)]
+    return fig, axes
+
+
+def _scatter_panel(ax, x, y, xlabel, ylabel, title=None,
+                   color=_SCATTER_FACE, lims=None):
+    """Square predicted-vs-target scatter. Returns a dict of stats."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+
+    if lims is None:
+        lo = np.floor(min(x.min(), y.min()) / 10) * 10
+        hi = np.ceil(max(x.max(), y.max()) / 10) * 10
+        lims = (lo, hi)
+
+    ax.scatter(x, y, color=color, **_SCATTER_KW)
+    ax.plot(lims, lims, ls=(0, (3, 2)), lw=0.6, color=_IDENTITY_COL, zorder=1)
+    slope, intercept = np.polyfit(x, y, 1)
+    xx = np.asarray(lims)
+    ax.plot(xx, intercept + slope * xx, lw=0.8, color=_REG_COL, zorder=3)
+
+    r = np.corrcoef(x, y)[0, 1]
+    mae = np.mean(np.abs(y - x))
+    r2 = 1 - np.sum((y - x) ** 2) / np.sum((x - x.mean()) ** 2)  # vs y = x
+
+    ax.text(0.04, 0.97, f"r = {r:.2f}\nMAE = {mae:.1f} yr\nslope = {slope:.2f}",
+            transform=ax.transAxes, va="top", fontsize=5.5, linespacing=1.35)
+
+    step = 20 if lims[1] - lims[0] > 60 else 10
+    ticks = np.arange(np.ceil(lims[0] / step) * step, lims[1] + 1e-9, step)
+    ax.set_xlim(lims); ax.set_ylim(lims); ax.set_aspect("equal")
+    ax.set_xticks(ticks); ax.set_yticks(ticks)
+    ax.set_xlabel(xlabel, labelpad=2)
+    ax.set_ylabel(ylabel, labelpad=2)
+    if title:
+        ax.set_title(title, pad=3)
+
+    return {"n": len(x), "r": r, "r2_identity": r2, "mae": mae,
+            "slope": slope, "intercept": intercept}
+
+
 def plot_predictions(labels, preds, clock=DEFAULT_CLOCK, ax=None,
-                     save_path=None, fig_width_mm=89):
+                     save_path=None, color=_SCATTER_FACE, lims=None):
     """Single-clock predicted vs. target scatter (notebook 01)."""
     target = "chronological age" if clock == DEFAULT_CLOCK else _clean(clock)
     with plt.rc_context(_NM_RC):
         if ax is None:
-            w = fig_width_mm * _MM
-            _, ax = plt.subplots(figsize=(w, w), constrained_layout=True)
+            _, (ax,) = _panel_figure(1)
         stats = _scatter_panel(ax, labels, preds,
                                xlabel=f"True {target} (years)",
                                ylabel="Predicted age (years)",
-                               title=_clean(clock))
+                               title=_clean(clock), color=color, lims=lims)
     _save(ax.figure, save_path)
     return ax, stats
 
 
 def plot_clock_panels(predictions, clock, chron_clock=DEFAULT_CLOCK,
-                      save_path=None, fig_width_mm=89):
+                      save_path=None, color=_SCATTER_FACE, lims=None):
     """
     Two-panel figure for one clock:
-      A — predicted <clock> vs. true <clock>
-      B — predicted <clock> vs. chronological age
+      left  — predicted <clock> vs. original <clock>
+      right — predicted <clock> vs. chronological age
 
     Returns
     -------
     fig, (ax_a, ax_b), {"pred_vs_true": stats, "pred_vs_chron": stats}
     """
     cols = [f"{clock}_pred", f"{clock}_true", f"{chron_clock}_true"]
-    df   = predictions[cols].dropna()
+    df = predictions[cols].dropna()
     if len(df) < 2:
         raise ValueError(f"Fewer than 2 samples with all of {cols} present.")
 
     label = _clean(clock)
-    w     = fig_width_mm * _MM
-
     with plt.rc_context(_NM_RC):
-        fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(w * 2, w * 0.52),
-                                         constrained_layout=True)
+        fig, (ax_a, ax_b) = _panel_figure(2)
         stats_a = _scatter_panel(
             ax_a, df[f"{clock}_true"], df[f"{clock}_pred"],
-            xlabel=f"True {label} (years)", ylabel=f"Predicted {label} (years)",
-            title=f"A   Predicted vs. true {label}",
+            xlabel=f"Original {label} (years)",
+            ylabel=f"EpiHydra {label} (years)",
+            title=label, color=color, lims=lims,
         )
         stats_b = _scatter_panel(
             ax_b, df[f"{chron_clock}_true"], df[f"{clock}_pred"],
-            xlabel="Chronological age (years)", ylabel=f"Predicted {label} (years)",
-            title=f"B   Predicted {label} vs. chronological age",
+            xlabel="Chronological age (years)",
+            ylabel=f"EpiHydra {label} (years)",
+            color=color, lims=lims,
         )
 
     _save(fig, save_path)
@@ -790,15 +927,20 @@ def plot_clock_panels(predictions, clock, chron_clock=DEFAULT_CLOCK,
 
 
 def plot_all_clock_panels(predictions, clock_names, chron_clock=DEFAULT_CLOCK,
-                          save_dir=None, fig_width_mm=89):
-    """plot_clock_panels for every clock except chron_clock. Returns {clock: result}."""
+                          save_dir=None, colors=None, lims=None):
+    """plot_clock_panels for every clock except chron_clock. Returns {clock: result}.
+
+    colors : optional {clock: hex}; falls back to _SCATTER_FACE.
+    """
+    from pathlib import Path
+    colors = colors or {}
     results = {}
     for clock in (c for c in clock_names if c != chron_clock):
         try:
             results[clock] = plot_clock_panels(
                 predictions, clock, chron_clock=chron_clock,
                 save_path=Path(save_dir) / clock if save_dir else None,
-                fig_width_mm=fig_width_mm,
+                color=colors.get(clock, _SCATTER_FACE), lims=lims,
             )
             plt.show()
         except ValueError as e:
@@ -966,565 +1108,34 @@ def plot_coverage_performance(coverage_results, metric="mae", clock_names=None,
     return fig, axes
 
 
-_GROUP_COLS = ("#92C5DE", "#F4A582")
-# Measured vs predicted, used in panels c and d.
-_SOURCE_COLS = {"measured": "#2166AC", "predicted": "#D6604D"}
-_CLOCK_COLS = ("#2166AC", "#D6604D", "#4DAF4A", "#984EA3", "#FF7F00", "#A65628")
-
-
+import numpy as np
+import pandas as pd
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+from pathlib import Path
 from scipy import stats
 
-def plot_clock_application_discrimination(
-    df: pd.DataFrame,
-    group_col: str = "hivstatus",
-    positive_label: str = "Positive",
-    chronological_col: str = "age_true",
-    clocks: dict | None = None,
-    acceleration: str = "residual",
-    n_boot: int = 500,
-    random_state: int = 0,
-    title: str | None = None,
-    output_path: str | Path | None = None,
-):
-    """Compare measured and predicted epigenetic clocks as group discriminators."""
-
-    _CLOCK_DISPLAY = {
-        "phenoage": "PhenoAge",
-        "grimage": "GrimAge",
-        "dunedinpace": "DunedinPACE",
-        "pcphenoage": "PC-PhenoAge",
-        "pcgrimage": "PC-GrimAge",
-        "skinblood": "Skin & blood",
-    }
-
-    if acceleration not in {"residual", "difference"}:
-        raise ValueError("acceleration must be 'residual' or 'difference'")
-
-    data = df.copy()
-
-    if data.index.name is not None and group_col not in data.columns:
-        data = data.reset_index()
-
-    for required in (group_col, chronological_col):
-        if required not in data.columns:
-            raise KeyError(f"Column '{required}' not found in the table.")
-
-    data = data[data[group_col].notna()].copy()
-    data[group_col] = data[group_col].astype(str).str.strip()
-
-    levels = sorted(data[group_col].unique())
-
-    if len(levels) != 2:
-        raise ValueError(
-            f"'{group_col}' must have exactly two levels, found: {levels}"
-        )
-
-    if positive_label not in levels:
-        raise ValueError(
-            f"positive_label '{positive_label}' not in {levels}"
-        )
-
-    negative_label = next(l for l in levels if l != positive_label)
-    ordered_levels = [negative_label, positive_label]
-    is_positive = (data[group_col] == positive_label).to_numpy()
-
-    # ---- identify clocks -----------------------------------------------
-    if clocks is None:
-        clocks = {}
-
-        for column in data.columns:
-            if not column.endswith("_age_pred"):
-                continue
-
-            prefix = column[:-len("_age_pred")]
-
-            if f"{prefix}_age_true" not in data.columns:
-                continue
-
-            display = _CLOCK_DISPLAY.get(
-                prefix.lower().replace("_", ""),
-                prefix.replace("_", " ").title()
-            )
-
-            clocks[display] = prefix
-
-        clocks.pop("", None)
-
-    if not clocks:
-        raise ValueError(
-            "No <clock>_age_pred / <clock>_age_true column pairs found."
-        )
-
-    chronological = data[chronological_col].to_numpy(dtype=float)
-
-    # ---- calculate age acceleration -----------------------------------
-    def accelerate(values: np.ndarray) -> np.ndarray:
-        if acceleration == "difference":
-            return values - chronological
-
-        ok = np.isfinite(values) & np.isfinite(chronological)
-        out = np.full_like(values, np.nan, dtype=float)
-
-        if ok.sum() < 3:
-            return out
-
-        slope, intercept = np.polyfit(
-            chronological[ok], values[ok], 1
-        )
-
-        out[ok] = values[ok] - (
-            slope * chronological[ok] + intercept
-        )
-
-        return out
-
-    # ---- statistical summary -------------------------------------------
-    def summarise(accel: np.ndarray, clock: str, source: str) -> dict:
-        ok = np.isfinite(accel)
-
-        a = accel[ok & is_positive]
-        b = accel[ok & ~is_positive]
-
-        row = {
-            "clock": clock,
-            "source": source,
-            f"n_{negative_label}": int(b.size),
-            f"n_{positive_label}": int(a.size),
-            f"median_{negative_label}": (
-                float(np.median(b)) if b.size else np.nan
-            ),
-            f"median_{positive_label}": (
-                float(np.median(a)) if a.size else np.nan
-            ),
-        }
-
-        if a.size < 2 or b.size < 2:
-            row.update(
-                p_value=np.nan,
-                cohens_d=np.nan,
-                auc=np.nan,
-                auc_lo=np.nan,
-                auc_hi=np.nan,
-            )
-            return row
-
-        row["p_value"] = float(
-            stats.mannwhitneyu(
-                a, b, alternative="two-sided"
-            )[1]
-        )
-
-        pooled = np.sqrt(
-            (
-                (a.size - 1) * a.var(ddof=1)
-                + (b.size - 1) * b.var(ddof=1)
-            ) / (a.size + b.size - 2)
-        )
-
-        row["cohens_d"] = (
-            float((a.mean() - b.mean()) / pooled)
-            if pooled else np.nan
-        )
-
-        labels = is_positive[ok].astype(int)
-        scores = accel[ok]
-
-        row["auc"] = float(
-            roc_auc_score(labels, scores)
-        )
-
-        if n_boot:
-            rng_boot = np.random.default_rng(random_state)
-            boots = []
-
-            for _ in range(n_boot):
-                idx = rng_boot.integers(
-                    0, labels.size, labels.size
-                )
-
-                if labels[idx].min() == labels[idx].max():
-                    continue
-
-                boots.append(
-                    roc_auc_score(labels[idx], scores[idx])
-                )
-
-            if boots:
-                row["auc_lo"], row["auc_hi"] = (
-                    float(np.percentile(boots, 2.5)),
-                    float(np.percentile(boots, 97.5)),
-                )
-            else:
-                row["auc_lo"] = row["auc_hi"] = np.nan
-
-        else:
-            row["auc_lo"] = row["auc_hi"] = np.nan
-
-        return row
-
-    # ---- calculate all clock statistics -------------------------------
-    accel_by = {}
-    rows = []
-
-    for clock, prefix in clocks.items():
-        for source, suffix in (
-            ("measured", "_age_true"),
-            ("predicted", "_age_pred"),
-        ):
-            values = data[f"{prefix}{suffix}"].to_numpy(dtype=float)
-            accel = accelerate(values)
-
-            accel_by[(clock, source)] = accel
-            rows.append(summarise(accel, clock, source))
-
-    stats_table = pd.DataFrame(rows)
-
-    # ---- figure --------------------------------------------------------
-    clock_names = list(clocks)
-
-    with mpl.rc_context(_NM_RC):
-
-        fig, axes = plt.subplots(
-            1, 3,
-            figsize=(183 * _MM, 90 * _MM),
-            gridspec_kw={
-                "width_ratios": [1.15, 1.15, 0.95],
-                "wspace": 0.48,
-            },
-        )
-
-        ax_a, ax_b, ax_c = axes
-        rng = np.random.default_rng(random_state)
-
-        # ---- boxplot panels --------------------------------------------
-        def panel_box(ax, source, label):
-
-            width = 0.32
-
-            for i, clock in enumerate(clock_names):
-
-                accel = accel_by[(clock, source)]
-
-                for j, level in enumerate(ordered_levels):
-
-                    mask = np.isfinite(accel) & (
-                        data[group_col].to_numpy() == level
-                    )
-
-                    values = accel[mask]
-
-                    if values.size == 0:
-                        continue
-
-                    pos = i + (j - 0.5) * width * 1.15
-
-                    bp = ax.boxplot(
-                        values,
-                        positions=[pos],
-                        widths=width,
-                        showfliers=False,
-                        patch_artist=True,
-                        medianprops=dict(
-                            color=_SCATTER_EDGE,
-                            linewidth=0.9
-                        ),
-                        boxprops=dict(
-                            linewidth=0.6,
-                            edgecolor=_SCATTER_EDGE
-                        ),
-                        whiskerprops=dict(
-                            linewidth=0.6,
-                            color=_SCATTER_EDGE
-                        ),
-                        capprops=dict(
-                            linewidth=0.6,
-                            color=_SCATTER_EDGE
-                        ),
-                    )
-
-                    bp["boxes"][0].set_facecolor(_GROUP_COLS[j])
-                    bp["boxes"][0].set_alpha(0.85)
-
-                    jitter = rng.uniform(
-                        -width * 0.28,
-                        width * 0.28,
-                        values.size
-                    )
-
-                    ax.scatter(
-                        pos + jitter,
-                        values,
-                        s=1.2,
-                        linewidths=0.2,
-                        facecolor="white",
-                        edgecolor=_SCATTER_EDGE,
-                        alpha=0.55,
-                        zorder=3,
-                    )
-
-            # Shared annotation height
-            finite = np.concatenate([
-                accel_by[(c, source)][
-                    np.isfinite(accel_by[(c, source)])
-                ]
-                for c in clock_names
-            ]) if clock_names else np.array([0.0])
-
-            lo, hi = (
-                (finite.min(), finite.max())
-                if finite.size else (0.0, 1.0)
-            )
-
-            span = hi - lo or 1.0
-            y_text = hi + span * 0.06
-
-            ax.set_ylim(
-                lo - span * 0.08,
-                hi + span * 0.26
-            )
-
-            for i, clock in enumerate(clock_names):
-
-                row = stats_table[
-                    (stats_table.clock == clock)
-                    & (stats_table.source == source)
-                ].iloc[0]
-
-                if np.isfinite(row.p_value):
-                    ax.text(
-                        i,
-                        y_text,
-                        _p_text(row.p_value),
-                        ha="center",
-                        va="bottom",
-                        fontsize=6.5,
-                        color=_REG_COL,
-                    )
-
-            ax.axhline(
-                0,
-                color=_REG_COL,
-                linewidth=0.6,
-                linestyle=(0, (3, 2)),
-                zorder=0,
-            )
-
-            ax.set_xticks(range(len(clock_names)))
-
-            ax.set_xticklabels(
-                clock_names,
-                rotation=25,
-                ha="right",
-                fontsize=7,
-            )
-
-            ax.set_xlim(
-                -0.6,
-                len(clock_names) - 0.4
-            )
-
-            ax.tick_params(
-                axis="both",
-                labelsize=7,
-                width=0.7
-            )
-
-            ax.set_title(
-                label,
-                loc="left",
-                fontweight="bold",
-                fontsize=8,
-                pad=7,
-            )
-
-            # One shared y-axis label for the two boxplot panels
-            if source == "measured":
-                ax.set_ylabel(
-                    "Age acceleration (years)",
-                    fontsize=8,
-                    labelpad=4,
-                )
-            else:
-                ax.set_ylabel("")
-
-        panel_box(ax_a, "measured", "a   Measured clocks")
-        panel_box(ax_b, "predicted", "b   Predicted clocks")
-
-        # ---- group legend ----------------------------------------------
-        handles = [
-            Patch(
-                facecolor=_GROUP_COLS[j],
-                edgecolor=_SCATTER_EDGE,
-                linewidth=0.6,
-                label=(
-                    f"{level} "
-                    f"(n={int((data[group_col] == level).sum())})"
-                ),
-            )
-            for j, level in enumerate(ordered_levels)
-        ]
-
-        fig.legend(
-            handles=handles,
-            frameon=False,
-            loc="upper center",
-            bbox_to_anchor=(0.5, 1.02),
-            ncol=2,
-            fontsize=7,
-            handlelength=1.1,
-            columnspacing=1.5,
-            handletextpad=0.5,
-        )
-
-        # ---- panel c: AUC ----------------------------------------------
-        width = 0.34
-
-        for j, source in enumerate(("measured", "predicted")):
-
-            sub = (
-                stats_table[
-                    stats_table.source == source
-                ].set_index("clock")
-            )
-
-            xs = (
-                np.arange(len(clock_names))
-                + (j - 0.5) * width * 1.1
-            )
-
-            vals = [
-                sub.loc[c, "auc"]
-                for c in clock_names
-            ]
-
-            ax_c.bar(
-                xs,
-                vals,
-                width=width,
-                color=_SOURCE_COLS[source],
-                alpha=0.9,
-                edgecolor=_SCATTER_EDGE,
-                linewidth=0.6,
-                label=source.title(),
-            )
-
-            lo = np.array([
-                sub.loc[c, "auc_lo"]
-                for c in clock_names
-            ], dtype=float)
-
-            hi = np.array([
-                sub.loc[c, "auc_hi"]
-                for c in clock_names
-            ], dtype=float)
-
-            if np.isfinite(lo).any():
-
-                err = np.vstack([
-                    np.array(vals) - lo,
-                    hi - np.array(vals)
-                ])
-
-                ax_c.errorbar(
-                    xs,
-                    vals,
-                    yerr=np.abs(err),
-                    fmt="none",
-                    ecolor=_SCATTER_EDGE,
-                    elinewidth=0.6,
-                    capsize=2,
-                    capthick=0.6,
-                )
-
-        ax_c.axhline(
-            0.5,
-            color=_REG_COL,
-            linewidth=0.6,
-            linestyle=(0, (3, 2)),
-        )
-
-        ax_c.set_xticks(range(len(clock_names)))
-
-        ax_c.set_xticklabels(
-            clock_names,
-            rotation=25,
-            ha="right",
-            fontsize=7,
-        )
-
-        ax_c.set_xlim(
-            -0.6,
-            len(clock_names) - 0.4
-        )
-
-        ax_c.set_ylim(0, 1)
-
-        ax_c.set_ylabel(
-            "AUC",
-            fontsize=8,
-            labelpad=4,
-        )
-
-        ax_c.tick_params(
-            axis="both",
-            labelsize=7,
-            width=0.7,
-        )
-
-        ax_c.set_title(
-            "c   Discrimination",
-            loc="left",
-            fontweight="bold",
-            fontsize=8,
-            pad=7,
-        )
-
-        ax_c.legend(
-            frameon=False,
-            loc="upper right",
-            fontsize=7,
-            handlelength=1.1,
-            handletextpad=0.4,
-        )
-
-        # ---- final layout ----------------------------------------------
-        if title:
-            fig.suptitle(
-                title,
-                fontsize=9,
-                fontweight="bold",
-                y=0.99,
-            )
-
-        fig.subplots_adjust(
-            left=0.09,
-            right=0.99,
-            bottom=0.22,
-            top=0.82,
-        )
-
-        if output_path is not None:
-
-            output_path = Path(output_path)
-            output_path.parent.mkdir(
-                parents=True,
-                exist_ok=True
-            )
-
-            fig.savefig(
-                output_path,
-                dpi=600,
-                bbox_inches="tight",
-                pad_inches=0.03,
-            )
-
-            print(f"saved {output_path}")
-
-    return fig, stats_table
-
-
-def _p_text(p: float) -> str:
-    """Format a p value the way a figure panel wants it."""
+# Uses _NM_RC and _MM from plot_style.py
+CLOCK_COLOR = {"Horvath": "#0072B2", "Hannum": "#009E73", "PhenoAge": "#CC79A7"}
+_EDGE, _REF = "#1A1A1A", "#4D4D4D"
+_GROUP_COLORS = ("#DDDDDD", "#F0B27A")       # negative group, positive group
+
+_CLOCK_DISPLAY = {
+    "horvath": "Horvath", "hannum": "Hannum", "phenoage": "PhenoAge",
+    "grimage": "GrimAge", "dunedinpace": "DunedinPACE",
+    "pcphenoage": "PC-PhenoAge", "pcgrimage": "PC-GrimAge",
+    "skinblood": "Skin & blood",
+}
+
+# Geometry (mm): same column grid as the trajectory row (58 mm slots,
+# 44 × 34 mm axes), so the two panels sit under the first two trajectory
+# panels and leave the third slot free for another panel.
+_LEFT, _COL, _AX_W, _AX_H = 14, 58, 44, 34
+_TOP, _BOTTOM = 7, 11
+
+
+def _p_text(p):
     if not np.isfinite(p):
         return ""
     if p < 0.001:
@@ -1532,12 +1143,259 @@ def _p_text(p: float) -> str:
     return f"P = {p:.3f}" if p < 0.01 else f"P = {p:.2f}"
 
 
+def plot_clock_application_discrimination(
+    df,
+    group_col="hivstatus",
+    positive_label="Positive",
+    subject_col="ID_raw",
+    chronological_col="age_true",
+    clocks=None,
+    acceleration="residual",
+    pair_agg="mean",
+    n_boot=2000,
+    random_state=0,
+    group_colors=_GROUP_COLORS,
+    output_path=None,
+):
+    """
+    Paired comparison of age acceleration between two conditions measured in
+    the same participants (e.g. before vs after ART), for measured clocks
+    (left) and EpiHydra (right).
+
+    Test: Wilcoxon signed-rank on within-participant differences
+    (positive − negative group), two-sided, no multiple-testing correction.
+    Participants without a sample in both groups are excluded. If a participant
+    has several samples in one group they are combined with `pair_agg`.
+
+    Returns
+    -------
+    fig
+    stats_table      : per clock × source – n pairs, medians, mean difference
+                       and Cohen's dz with 95% participant-bootstrap CIs, P
+    comparison_table : per clock – |dz| EpiHydra minus |dz| measured, with a
+                       paired bootstrap CI (same participants resampled), i.e. a
+                       direct test of whether EpiHydra detects a larger effect
+    """
+    if acceleration not in {"residual", "difference"}:
+        raise ValueError("acceleration must be 'residual' or 'difference'")
+
+    data = df.copy()
+    if data.index.name is not None and group_col not in data.columns:
+        data = data.reset_index()
+    for col in (group_col, chronological_col, subject_col):
+        if col not in data.columns:
+            raise KeyError(f"Column '{col}' not found in the table.")
+
+    data = data[data[group_col].notna()].copy()
+    data[group_col] = data[group_col].astype(str).str.strip()
+    levels = sorted(data[group_col].unique())
+    if len(levels) != 2:
+        raise ValueError(f"'{group_col}' must have exactly two levels, found: {levels}")
+    if positive_label not in levels:
+        raise ValueError(f"positive_label '{positive_label}' not in {levels}")
+    negative_label = next(l for l in levels if l != positive_label)
+    ordered = [negative_label, positive_label]
+
+    # ---- clocks ----------------------------------------------------------
+    if clocks is None:
+        clocks = {}
+        for column in data.columns:
+            if column.endswith("_age_pred"):
+                prefix = column[: -len("_age_pred")]
+                if prefix and f"{prefix}_age_true" in data.columns:
+                    key = prefix.lower().replace("_", "")
+                    clocks[_CLOCK_DISPLAY.get(key, prefix.replace("_", " ").title())] = prefix
+    if not clocks:
+        raise ValueError("No <clock>_age_pred / <clock>_age_true column pairs found.")
+    clock_names = list(clocks)
+
+    # ---- age acceleration (fitted on the whole cohort, all samples) ------
+    chron = pd.to_numeric(data[chronological_col], errors="coerce").to_numpy(float)
+
+    def accelerate(values):
+        if acceleration == "difference":
+            return values - chron
+        ok = np.isfinite(values) & np.isfinite(chron)
+        out = np.full(len(values), np.nan)
+        if ok.sum() >= 3:
+            slope, icpt = np.polyfit(chron[ok], values[ok], 1)
+            out[ok] = values[ok] - (slope * chron[ok] + icpt)
+        return out
+
+    sources = (("measured", "_age_true"), ("predicted", "_age_pred"))
+    for clock, prefix in clocks.items():
+        for source, suffix in sources:
+            vals = pd.to_numeric(data[f"{prefix}{suffix}"], errors="coerce").to_numpy(float)
+            data[f"_eaa_{clock}_{source}"] = accelerate(vals)
+
+    # ---- paired statistics -------------------------------------------------
+    rng = np.random.default_rng(random_state)
+    pairs, rows, comp_rows = {}, [], []
+
+    for clock in clock_names:
+        wide = {}
+        for source, _ in sources:
+            w = (data.groupby([subject_col, group_col])[f"_eaa_{clock}_{source}"]
+                     .agg(pair_agg).unstack(group_col))
+            wide[source] = w.reindex(columns=ordered).dropna()
+        # same participants in both panels, so the comparison is paired
+        common = wide["measured"].index.intersection(wide["predicted"].index)
+        n = len(common)
+        boot_idx = rng.integers(0, n, (n_boot, n)) if n_boot and n > 1 else None
+        dz_boot = {}
+
+        for source, _ in sources:
+            w = wide[source].loc[common]
+            pairs[(clock, source)] = w
+            d = (w[positive_label] - w[negative_label]).to_numpy()
+            row = {"clock": clock, "source": source, "n_pairs": n,
+                   f"median_{negative_label}": w[negative_label].median(),
+                   f"median_{positive_label}": w[positive_label].median()}
+            if n < 2:
+                rows.append(row)
+                continue
+            sd = d.std(ddof=1)
+            row.update(mean_diff=d.mean(), median_diff=np.median(d),
+                       dz=d.mean() / sd if sd else np.nan,
+                       p_value=stats.wilcoxon(d, alternative="two-sided").pvalue)
+            if boot_idx is not None:
+                bd = d[boot_idx]
+                means = bd.mean(1)
+                dzs = means / bd.std(1, ddof=1)
+                dz_boot[source] = dzs
+                row["mean_diff_lo"], row["mean_diff_hi"] = np.percentile(means, [2.5, 97.5])
+                row["dz_lo"], row["dz_hi"] = np.nanpercentile(dzs, [2.5, 97.5])
+            rows.append(row)
+
+        if len(dz_boot) == 2:
+            delta = np.abs(dz_boot["predicted"]) - np.abs(dz_boot["measured"])
+            m = next(r for r in rows if r["clock"] == clock and r["source"] == "measured")
+            p = next(r for r in rows if r["clock"] == clock and r["source"] == "predicted")
+            lo, hi = np.nanpercentile(delta, [2.5, 97.5])
+            comp_rows.append({"clock": clock, "n_pairs": n,
+                              "abs_dz_measured": abs(m["dz"]),
+                              "abs_dz_epihydra": abs(p["dz"]),
+                              "delta_abs_dz": abs(p["dz"]) - abs(m["dz"]),
+                              "delta_lo": lo, "delta_hi": hi})
+
+    from statsmodels.stats.multitest import multipletests
+    
+    stats_table = pd.DataFrame(rows)
+    stats_table["p_adj"] = np.nan
+    for source, idx in stats_table.groupby("source").groups.items():
+        p = stats_table.loc[idx, "p_value"]
+        ok = p.notna()
+        if ok.any():
+            stats_table.loc[p[ok].index, "p_adj"] = multipletests(
+                p[ok], method="fdr_bh")[1]
+    comparison_table = pd.DataFrame(comp_rows)
+
+    # ---- figure ----------------------------------------------------------
+    W = _LEFT + _COL + _AX_W + 4
+    H = _TOP + _AX_H + _BOTTOM
+    all_vals = np.concatenate([w.to_numpy().ravel() for w in pairs.values()])
+    all_vals = all_vals[np.isfinite(all_vals)]
+    lo, hi = (all_vals.min(), all_vals.max()) if all_vals.size else (-1, 1)
+    span = (hi - lo) or 1.0
+    ylim = (lo - 0.05 * span, hi + 0.20 * span)
+    jitter_rng = np.random.default_rng(random_state + 1)
+    width = 0.32
+
+    with mpl.rc_context(_NM_RC):
+        fig = plt.figure(figsize=(W * _MM, H * _MM))
+        axes = [fig.add_axes([(_LEFT + i * _COL) / W, _BOTTOM / H, _AX_W / W, _AX_H / H])
+                for i in range(2)]
+
+        for ax, (source, _), title in zip(axes, sources, ("Measured clock", "EpiHydra")):
+            for i, clock in enumerate(clock_names):
+                w = pairs[(clock, source)]
+                for j, level in enumerate(ordered):
+                    v = w[level].to_numpy()
+                    if v.size == 0:
+                        continue
+                    pos = i + (j - 0.5) * width * 1.15
+                    bp = ax.boxplot(
+                        v, positions=[pos], widths=width, showfliers=False,
+                        patch_artist=True,
+                        medianprops=dict(color=_EDGE, lw=0.8),
+                        boxprops=dict(lw=0.5, edgecolor=_EDGE),
+                        whiskerprops=dict(lw=0.5, color=_EDGE),
+                        capprops=dict(lw=0.5, color=_EDGE),
+                    )
+                    bp["boxes"][0].set_facecolor(group_colors[j])
+                    ax.scatter(pos + jitter_rng.uniform(-width * 0.28, width * 0.28, v.size),
+                               v, s=1.0, lw=0.2, facecolor="white", edgecolor=_EDGE,
+                               alpha=0.5, zorder=3, rasterized=True)
+
+                r = stats_table[(stats_table.clock == clock) &
+                                (stats_table.source == source)].iloc[0]
+                ax.text(i, hi + 0.06 * span, _p_text(r.get("p_adj", np.nan)),
+                        ha="center", va="bottom", fontsize=5.5, color=_REF)
+
+            ax.axhline(0, color=_REF, lw=0.5, ls=(0, (3, 2)), zorder=0)
+            ax.set_xticks(range(len(clock_names)), clock_names)
+            for lab, clock in zip(ax.get_xticklabels(), clock_names):
+                lab.set_color(CLOCK_COLOR.get(clock, _EDGE))
+            ax.tick_params(axis="x", length=0)
+            ax.set_xlim(-0.6, len(clock_names) - 0.4)
+            ax.set_ylim(ylim)
+            ax.set_title(title, loc="left", fontweight="bold", pad=3)
+
+        axes[0].set_ylabel("Age acceleration (years)")
+        axes[1].set_yticklabels([])
+
+        n_pairs = int(stats_table["n_pairs"].max())
+        fig.legend(
+            handles=[Patch(facecolor=group_colors[j], edgecolor=_EDGE, lw=0.5,
+                           label=level) for j, level in enumerate(ordered)],
+            title=f"n = {n_pairs} participants", title_fontsize=5.5,
+            frameon=False, loc="upper right", bbox_to_anchor=(1.0, 1.0),
+            ncol=2, fontsize=5.5, handlelength=1.0, columnspacing=1.0,
+            handletextpad=0.4,
+        )
+
+    if output_path is not None:
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_path)
+        print(f"saved {output_path}")
+
+    return fig, stats_table, comparison_table
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
-
 from pathlib import Path
+from statsmodels.nonparametric.smoothers_lowess import lowess
+
+# Uses _NM_RC and _MM from plot_style.py
+CLOCK_COLOR = {"Horvath": "#0072B2", "Hannum": "#009E73", "PhenoAge": "#CC79A7"}
+MEASURED_COLOR = "#7A7A7A"
+
+
+def _lowess_on_grid(x, y, grid, frac):
+    """LOWESS fit evaluated on `grid`; NaN outside the range of x."""
+    fit = lowess(y, x, frac=frac, return_sorted=True)
+    xs, idx = np.unique(fit[:, 0], return_index=True)
+    out = np.interp(grid, xs, fit[idx, 1])
+    out[(grid < xs[0]) | (grid > xs[-1])] = np.nan
+    return out
+
+
+def _cluster_bootstrap_lowess(x, y, subjects, grid, frac, n_boot, rng):
+    """LOWESS trend with a 95% CI from resampling participants, not samples,
+    so repeated measures from one person stay together."""
+    groups = pd.Series(np.arange(len(x))).groupby(subjects).apply(np.array)
+    group_idx = list(groups.values)
+    fit = _lowess_on_grid(x, y, grid, frac)
+    boots = np.full((n_boot, len(grid)), np.nan)
+    for b in range(n_boot):
+        pick = rng.integers(0, len(group_idx), len(group_idx))
+        idx = np.concatenate([group_idx[i] for i in pick])
+        boots[b] = _lowess_on_grid(x[idx], y[idx], grid, frac)
+    lo, hi = np.nanpercentile(boots, [2.5, 97.5], axis=0)
+    return fit, lo, hi
 
 
 def plot_clock_art_trajectories(
@@ -1546,366 +1404,962 @@ def plot_clock_art_trajectories(
     subject_col="ID_raw",
     age_col="chron_age",
     clocks=("Horvath", "Hannum", "PhenoAge"),
-    acceleration="difference",
+    acceleration="residual",
+    frac=2 / 3,
     n_boot=500,
-    figsize=(183, 125),
     xlim=(-20, 20),
+    sharey=True,
+    show_individuals=False,
     output_path=None,
     random_state=42,
 ):
     """
-    Plot longitudinal epigenetic age acceleration around ART initiation.
+    Epigenetic age acceleration around ART initiation, one panel per clock.
+    Measured clock (grey) and EpiHydra prediction (clock colour) are overlaid,
+    each as a LOWESS trend with a 95% participant-level bootstrap CI.
 
-    Layout
-    ------
-    Row 1: Measured clocks (_age_true)
-    Row 2: Predicted clocks (_age_pred)
+    acceleration : "residual" (default) – residual from regressing clock age
+                   on chronological age, so both curves are centred on 0;
+                   "difference" – clock age minus chronological age.
+    frac         : LOWESS span (seaborn's default was 2/3).
+    show_individuals : draw faint per-participant EpiHydra trajectories.
 
-    Individual trajectories are shown in grey.
-    LOWESS trend and 95% confidence interval are shown in blue.
-
-    Parameters
-    ----------
-    df : pd.DataFrame
-        Longitudinal dataset, one row per sample.
-
-    x_col : str
-        Time relative to ART initiation, in years.
-
-    subject_col : str
-        Participant identifier.
-
-    age_col : str
-        Chronological age column.
-
-    clocks : tuple
-        Clock names to plot.
-
-    acceleration : str
-        "difference": clock age - chronological age.
-        "residual": residuals from regression of clock age on age.
-
-    n_boot : int
-        Bootstrap iterations for LOWESS confidence intervals.
-
-    figsize : tuple
-        Figure dimensions in mm.
-
-    xlim : tuple or None
-        X-axis limits.
-
-    output_path : str or Path
-        Optional output filename.
+    Returns fig, axes, data (with EAA columns), trends
+    (trends[(clock, source)] = DataFrame of grid, fit, lo, hi).
     """
-
-    # ---------------------------------------------------------------
-    # Column mappings
-    # ---------------------------------------------------------------
-
-    clock_prefixes = {
-        "Horvath": "horvath",
-        "Hannum": "hannum",
-        "PhenoAge": "phenoage",
-    }
-
+    prefixes = {"Horvath": "horvath", "Hannum": "hannum", "PhenoAge": "phenoage"}
     if acceleration not in {"difference", "residual"}:
-        raise ValueError(
-            "acceleration must be 'difference' or 'residual'"
-        )
-
-    # ---------------------------------------------------------------
-    # Validate and prepare data
-    # ---------------------------------------------------------------
+        raise ValueError("acceleration must be 'difference' or 'residual'")
 
     data = df.copy()
-
     required = [x_col, subject_col, age_col]
-
     for clock in clocks:
-        if clock not in clock_prefixes:
+        if clock not in prefixes:
             raise ValueError(f"Unknown clock: {clock}")
-
-        prefix = clock_prefixes[clock]
-
-        required.extend([
-            f"{prefix}_age_true",
-            f"{prefix}_age_pred",
-        ])
-
+        required += [f"{prefixes[clock]}_age_true", f"{prefixes[clock]}_age_pred"]
     missing = [c for c in required if c not in data.columns]
-
     if missing:
         raise KeyError(f"Missing columns: {missing}")
 
     for col in [x_col, age_col]:
-        data[col] = pd.to_numeric(
-            data[col], errors="coerce"
-        )
+        data[col] = pd.to_numeric(data[col], errors="coerce")
+    data = data.dropna(subset=[x_col, subject_col, age_col]).copy()
 
-    data = data.dropna(
-        subset=[x_col, subject_col, age_col]
-    ).copy()
-
-    # ---------------------------------------------------------------
-    # Calculate EAA for each clock
-    # ---------------------------------------------------------------
-
-    eaa_columns = {}
-
+    # ------------------------------------------------------------- EAA ----
+    eaa_cols = {}
     for clock in clocks:
-
-        prefix = clock_prefixes[clock]
-
-        for source, suffix in [
-            ("measured", "_age_true"),
-            ("predicted", "_age_pred"),
-        ]:
-
-            value_col = f"{prefix}{suffix}"
-            eaa_col = f"{prefix}_{source}_EAA"
-
-            values = pd.to_numeric(
-                data[value_col], errors="coerce"
-            )
-
+        p = prefixes[clock]
+        for source, suffix in [("measured", "_age_true"), ("predicted", "_age_pred")]:
+            vals = pd.to_numeric(data[f"{p}{suffix}"], errors="coerce")
+            col = f"{p}_{source}_EAA"
             if acceleration == "difference":
-
-                data[eaa_col] = values - data[age_col]
-
+                data[col] = vals - data[age_col]
             else:
+                ok = vals.notna()
+                res = np.full(len(data), np.nan)
+                if ok.sum() >= 3:
+                    a = data.loc[ok, age_col].to_numpy()
+                    slope, icpt = np.polyfit(a, vals[ok], 1)
+                    res[ok.to_numpy()] = vals[ok].to_numpy() - (slope * a + icpt)
+                data[col] = res
+            eaa_cols[(clock, source)] = col
 
-                valid = (
-                    values.notna()
-                    & data[age_col].notna()
-                )
+    # ---------------------------------------------------------- layout ----
+    n = len(clocks)
+    COL, AX_W, AX_H = 58, 44, 34          # mm
+    LEFT, TOP, BOTTOM = 14, 7, 11
+    W = LEFT + COL * (n - 1) + AX_W + 4
+    H = TOP + AX_H + BOTTOM
+    rng = np.random.default_rng(random_state)
+    trends = {}
 
-                residuals = np.full(
-                    len(data), np.nan, dtype=float
-                )
+    with plt.rc_context(_NM_RC):
+        fig = plt.figure(figsize=(W * _MM, H * _MM))
+        axes = [fig.add_axes([(LEFT + i * COL) / W, BOTTOM / H, AX_W / W, AX_H / H])
+                for i in range(n)]
 
-                if valid.sum() >= 3:
+        for ax, clock in zip(axes, clocks):
+            colors = {"measured": MEASURED_COLOR, "predicted": CLOCK_COLOR[clock]}
 
-                    slope, intercept = np.polyfit(
-                        data.loc[valid, age_col],
-                        values[valid],
-                        1,
-                    )
+            if show_individuals:
+                col = eaa_cols[(clock, "predicted")]
+                for _, g in data[[subject_col, x_col, col]].dropna().groupby(subject_col):
+                    if len(g) > 1:
+                        g = g.sort_values(x_col)
+                        ax.plot(g[x_col], g[col], color=colors["predicted"],
+                                lw=0.3, alpha=0.12, zorder=1)
 
-                    residuals[valid.to_numpy()] = (
-                        values[valid].to_numpy()
-                        - (
-                            slope * data.loc[valid, age_col].to_numpy()
-                            + intercept
-                        )
-                    )
-
-                data[eaa_col] = residuals
-
-            eaa_columns[(clock, source)] = eaa_col
-
-    # ---------------------------------------------------------------
-    # Figure
-    # ---------------------------------------------------------------
-
-    fig, axes = plt.subplots(
-        2,
-        3,
-        figsize=(
-            figsize[0] / 25.4,
-            figsize[1] / 25.4,
-        ),
-        sharex=True,
-    )
-
-    colors = {
-        "individual": "#B8B8B8",
-        "smooth": "#36A9D6",
-        "zero": "#555555",
-    }
-
-    row_sources = [
-        ("measured", "_true"),
-        ("predicted", "_pred"),
-    ]
-
-    # ---------------------------------------------------------------
-    # Plot each clock
-    # ---------------------------------------------------------------
-
-    for row_idx, (source, suffix) in enumerate(row_sources):
-
-        for col_idx, clock in enumerate(clocks):
-
-            ax = axes[row_idx, col_idx]
-
-            eaa_col = eaa_columns[(clock, source)]
-
-            plot_data = data[
-                [subject_col, x_col, eaa_col]
-            ].copy()
-
-            plot_data = plot_data.dropna(
-                subset=[x_col, eaa_col]
-            )
-
-            # -------------------------------------------------------
-            # Individual trajectories
-            # -------------------------------------------------------
-
-            for _, subject_data in plot_data.groupby(
-                subject_col, sort=False
-            ):
-
-                subject_data = subject_data.sort_values(x_col)
-
-                if len(subject_data) < 2:
+            for source, z in [("measured", 2), ("predicted", 3)]:
+                col = eaa_cols[(clock, source)]
+                d = data[[subject_col, x_col, col]].dropna()
+                if len(d) < 5:
                     continue
+                x, y = d[x_col].to_numpy(float), d[col].to_numpy(float)
+                lo_x = max(x.min(), xlim[0]) if xlim else x.min()
+                hi_x = min(x.max(), xlim[1]) if xlim else x.max()
+                grid = np.linspace(lo_x, hi_x, 200)
+                fit, lo, hi = _cluster_bootstrap_lowess(
+                    x, y, d[subject_col].to_numpy(), grid, frac, n_boot, rng)
+                trends[(clock, source)] = pd.DataFrame(
+                    {"grid": grid, "fit": fit, "lo": lo, "hi": hi})
+                ax.fill_between(grid, lo, hi, color=colors[source], alpha=0.18,
+                                lw=0, zorder=z)
+                ax.plot(grid, fit, color=colors[source], lw=1.2, zorder=z + 0.5,
+                        ls="-" if source == "predicted" else (0, (3, 1.5)))
 
-                ax.plot(
-                    subject_data[x_col],
-                    subject_data[eaa_col],
-                    color=colors["individual"],
-                    linewidth=0.45,
-                    alpha=0.55,
-                    zorder=1,
-                )
-
-            # -------------------------------------------------------
-            # LOWESS trend and 95% CI
-            # -------------------------------------------------------
-
-            if len(plot_data) >= 5:
-
-                sns.regplot(
-                    data=plot_data,
-                    x=x_col,
-                    y=eaa_col,
-                    lowess=True,
-                    scatter=False,
-                    ci=95,
-                    n_boot=n_boot,
-                    color=colors["smooth"],
-                    line_kws={
-                        "linewidth": 1.6,
-                        "zorder": 3,
-                    },
-                    ax=ax,
-                    seed=random_state,
-                )
-
-            # -------------------------------------------------------
-            # ART initiation and zero reference
-            # -------------------------------------------------------
-
-            ax.axvline(
-                0,
-                color=colors["zero"],
-                linestyle="--",
-                linewidth=0.7,
-                alpha=0.8,
-                zorder=2,
-            )
-
-            ax.axhline(
-                0,
-                color=colors["zero"],
-                linestyle=":",
-                linewidth=0.5,
-                alpha=0.6,
-                zorder=0,
-            )
-
-            # -------------------------------------------------------
-            # Titles
-            # -------------------------------------------------------
-
-            panel_letter = (
-                chr(65 + col_idx)
-                if row_idx == 0
-                else chr(68 + col_idx)
-            )
-
-            source_label = (
-                "Measured"
-                if source == "measured"
-                else "Predicted"
-            )
-
-            ax.set_title(
-                f"{panel_letter}  {clock} ({source_label})",
-                loc="left",
-                fontsize=8,
-                fontweight="bold",
-                pad=5,
-            )
-
-            # -------------------------------------------------------
-            # Axes formatting
-            # -------------------------------------------------------
-
-            ax.set_ylabel(
-                "EAA (years)",
-                fontsize=7,
-            )
-
-            if row_idx == 1:
-
-                ax.set_xlabel(
-                    "Time since start of ART (years)",
-                    fontsize=7,
-                )
-
-            else:
-
-                ax.set_xlabel("")
-
-            ax.tick_params(
-                axis="both",
-                labelsize=6.5,
-                width=0.6,
-                length=2.5,
-            )
-
-            ax.spines["top"].set_visible(False)
-            ax.spines["right"].set_visible(False)
-
-            ax.spines["left"].set_linewidth(0.6)
-            ax.spines["bottom"].set_linewidth(0.6)
-
-            ax.grid(False)
-
-            if xlim is not None:
+            ax.axvline(0, color="#555555", ls="--", lw=0.5, zorder=0)
+            ax.axhline(0, color="#555555", ls=":", lw=0.4, zorder=0)
+            if xlim:
                 ax.set_xlim(xlim)
+            ax.set_title(clock, color=CLOCK_COLOR[clock], fontweight="bold", pad=3)
+            ax.set_xlabel("Time since ART start (years)")
 
-    # ---------------------------------------------------------------
-    # Final layout
-    # ---------------------------------------------------------------
+        axes[0].set_ylabel("Age acceleration (years)")
+        if sharey:
+            lims = [a.get_ylim() for a in axes]
+            yl = (min(l[0] for l in lims), max(l[1] for l in lims))
+            for a in axes:
+                a.set_ylim(yl)
+            for a in axes[1:]:
+                a.set_yticklabels([])
 
-    fig.subplots_adjust(
-        left=0.09,
-        right=0.99,
-        bottom=0.10,
-        top=0.94,
-        wspace=0.35,
-        hspace=0.42,
-    )
+        axes[0].legend(handles=[
+            Line2D([0], [0], color=MEASURED_COLOR, lw=1.2, ls=(0, (3, 1.5)),
+                   label="Measured clock"),
+            Line2D([0], [0], color=CLOCK_COLOR[clocks[0]], lw=1.2,
+                   label="EpiHydra"),
+        ], frameon=False, loc="lower left", fontsize=5.5, handlelength=2)
 
     if output_path is not None:
-
         output_path = Path(output_path)
-        output_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        fig.savefig(
-            output_path,
-            dpi=600,
-            bbox_inches="tight",
-            pad_inches=0.03,
-        )
-
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(output_path)
         print(f"Saved: {output_path}")
 
-    return fig, axes, data
+    return fig, axes, data, trends
 
+# ═════════════════════════════════════════════════════════════════════════════
+# 7. Feature importance (integrated gradients)
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# Paste this section at the end of eval_utils.py. It only uses imports that
+# eval_utils already has (numpy as np, pandas as pd, torch, scipy.stats as
+# stats); tqdm and warnings are imported inside the functions.
+#
+# Integrated gradients (IG) for one sample x, baseline x', and one clock head f:
+#
+#     IG_i = (x_i - x'_i) * ∫₀¹ ∂f(x' + α(x - x')) / ∂x_i  dα
+#
+# The integral is approximated with Gauss–Legendre quadrature over α. IG is
+# "complete": Σ_i IG_i = f(x) - f(x'), which every run checks per sample.
+#
+# Attributions are taken with respect to the methylation VALUE tensor that the
+# backbone's continuous value encoder receives. Only observed CpGs are
+# attributed: CLS, padding and missing CpGs (value -2) keep their input value
+# in the baseline, so their attribution is exactly zero.
+
+
+def cpg_names(vocab):
+    """Probe names in the order of the 'data' arrays (vocab.CpG_ids order)."""
+    return [vocab.vocab.lookup_token(int(t)) for t in vocab.CpG_ids]
+
+
+def mean_reference_by_token(df, vocab, device):
+    """
+    Per-CpG mean beta of df['data'] as a token-indexed tensor, for use as the
+    IG baseline (NaN where a CpG is never observed). Same layout as
+    reference_by_token().
+
+    df : DataFrame from build_*dataloaders with a 'data' column, ideally the
+         TRAINING split (dataloader['train_df']); the evaluation cohort works
+         if the training data are not loaded.
+    """
+    import warnings
+
+    X = np.stack(df["data"].to_list()).astype(np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=RuntimeWarning)   # all-NaN probes
+        mean = np.nanmean(X, axis=0)
+
+    ref = torch.full((len(vocab.vocab),), float("nan"), dtype=torch.float32)
+    ref[torch.as_tensor(vocab.CpG_ids, dtype=torch.long)] = torch.as_tensor(mean)
+    print(f"Baseline: mean beta of {len(df):,} samples for "
+          f"{int(np.isfinite(mean).sum()):,} of {len(mean):,} vocab CpGs")
+    return ref.to(device)
+
+
+def _encode_with_grad(model, gene_ids, values):
+    """
+    MultiClockPredictor.encode() without its torch.no_grad(), so gradients can
+    flow from the clock heads back to the input values. The backbone weights
+    stay frozen (requires_grad=False); only the input carries gradients.
+    """
+    mask, captured = gene_ids.eq(model.pad_id), {}
+    hook = model.backbone.transformer_encoder.register_forward_hook(
+        lambda module, inp, out: captured.update(hidden=out)
+    )
+    try:
+        model.backbone(gene_ids, values, src_key_padding_mask=mask, batch_labels=None)
+    finally:
+        hook.remove()
+    return captured["hidden"], mask
+
+
+def integrated_gradients_multiclock(
+    model,
+    dataset,
+    scalers,
+    device,
+    baseline_ref,
+    clock_names=None,
+    n_samples=200,
+    sample_ids=None,
+    n_steps=32,
+    ig_batch_size=16,
+    seed=42,
+    amp=True,
+    grad_scale=1024.0,
+    return_per_sample=False,
+    verbose=True,
+):
+    """
+    CpG importance for every clock head of a MultiClockPredictor via
+    integrated gradients, in years of predicted age.
+
+    For each sample, the backbone runs once per chunk of interpolation steps
+    and the gradient of every head is taken from that shared forward pass.
+
+    Parameters
+    ----------
+    model         : MultiClockPredictor from build_multiclock_model (eval mode)
+    dataset       : the MultiClockDataset, e.g. dataloader['loader'].dataset
+                    (build it with mask_ratio=0 so inputs are unmasked)
+    scalers       : {clock: MinMaxScaler}; used to express attributions in years
+    baseline_ref  : token-indexed tensor of baseline betas, from
+                    mean_reference_by_token() or reference_by_token()
+    clock_names   : heads to explain; None = all heads of the model
+    n_samples     : random subset size (None = every sample in the dataset)
+    sample_ids    : explicit list of sample IDs (overrides n_samples)
+    n_steps       : Gauss–Legendre nodes for the α integral (16–64)
+    ig_batch_size : interpolated inputs per forward pass; lower it if you run
+                    out of GPU memory, raise it if memory allows
+    amp           : fp16 autocast as in training/inference. Set False only if
+                    the backbone runs in fp32 (flash attention needs fp16)
+    grad_scale    : the head output is multiplied by this before backward and
+                    the gradient divided by it afterwards, so small gradients
+                    do not underflow in fp16. Has no effect on the result.
+    return_per_sample : also return per-sample attribution matrices
+                    (n_samples × n_CpGs per clock; ~40 MB per clock for 200)
+
+    Returns
+    -------
+    dict with
+      'importance' : {clock: DataFrame indexed by CpG probe, sorted by
+                     importance} with columns
+                       mean_abs_attr  mean |attribution| in years over the
+                                      samples where the CpG was observed
+                       mean_attr      mean signed attribution (direction)
+                       n_observed     samples in which the CpG was observed
+                       frac_observed  n_observed / number of samples
+                       rank           1 = most important
+      'checks'     : DataFrame, one row per sample × clock: prediction at the
+                     input and at the baseline (years), their difference
+                     ('delta'), the summed attributions ('sum_attr') and the
+                     completeness error. sum_attr should ≈ delta.
+      'sample_ids' : the samples explained
+      'per_sample' : {clock: DataFrame samples × CpGs}, if return_per_sample
+    """
+    try:
+        from tqdm.auto import tqdm
+    except ImportError:                                   # plain loop if no tqdm
+        def tqdm(x, **_):
+            return x
+
+    clock_names = list(clock_names or model.clock_names)
+    model.eval()                     # BatchNorm uses running stats → samples independent
+    use_amp = amp and device.type == "cuda"
+
+    # ── Samples ──────────────────────────────────────────────────────────────
+    all_ids = [str(s) for s in dataset.sample_ids]
+    if sample_ids is not None:
+        pos = {s: i for i, s in enumerate(all_ids)}
+        idx = [pos[str(s)] for s in sample_ids]
+    elif n_samples is None or n_samples >= len(all_ids):
+        idx = list(range(len(all_ids)))
+    else:
+        rng = np.random.default_rng(seed)
+        idx = sorted(rng.choice(len(all_ids), n_samples, replace=False).tolist())
+
+    # ── Quadrature over α ∈ [0, 1] ──────────────────────────────────────────
+    nodes, weights = np.polynomial.legendre.leggauss(n_steps)
+    alphas = torch.tensor((nodes + 1) / 2, dtype=torch.float32, device=device)
+    alpha_w = torch.tensor(weights / 2, dtype=torch.float32, device=device)
+
+    # ── Accumulators, indexed by token ID ───────────────────────────────────
+    vocab   = dataset.vocab
+    n_tok   = len(vocab.vocab)
+    cpg_ids = torch.as_tensor(vocab.CpG_ids, dtype=torch.long, device=device)
+    years   = {c: float(scalers[c].data_range_[0]) for c in clock_names}
+    sum_abs = {c: torch.zeros(n_tok, dtype=torch.float64, device=device) for c in clock_names}
+    sum_sgn = {c: torch.zeros(n_tok, dtype=torch.float64, device=device) for c in clock_names}
+    n_obs   = torch.zeros(n_tok, dtype=torch.float64, device=device)
+    per_sample = {c: [] for c in clock_names} if return_per_sample else None
+    checks = []
+
+    def to_years(c, v):
+        return float(scalers[c].inverse_transform(np.array([[v]], dtype=float))[0, 0])
+
+    for i in tqdm(idx, desc="Integrated gradients", disable=not verbose):
+        gene_ids, _, values, _, _, _, ids = dataset.collater([dataset[i]])
+        g = gene_ids.to(device)                          # (1, L)
+        x = values.to(device).float()                    # (1, L), unmasked betas
+
+        # Attribute only observed CpGs that have a baseline value
+        ref = baseline_ref[g]
+        attributable = g.ne(model.pad_id) & x.ge(0) & ~torch.isnan(ref)
+        attributable[:, 0] = False                       # CLS token
+        base = torch.where(attributable, ref, x)         # = x where not attributable
+        diff = (x - base)[0]                             # (L,), 0 where not attributable
+
+        # ── Path integral of the gradients ──────────────────────────────────
+        grads = {c: torch.zeros_like(diff) for c in clock_names}
+        for start in range(0, n_steps, ig_batch_size):
+            a  = alphas[start:start + ig_batch_size]
+            wa = alpha_w[start:start + ig_batch_size].view(-1, 1)
+            k  = len(a)
+            xi = (base + a.view(-1, 1) * diff.view(1, -1)).detach().requires_grad_(True)
+
+            with torch.autocast(device_type=device.type, dtype=torch.float16,
+                                enabled=use_amp):
+                hidden, mask = _encode_with_grad(model, g.repeat(k, 1), xi)
+                outs = [model.heads[c](hidden, key_padding_mask=mask)[0]
+                        for c in clock_names]
+
+            for j, (c, out) in enumerate(zip(clock_names, outs)):
+                (gr,) = torch.autograd.grad(
+                    out.float().sum() * grad_scale, xi,
+                    retain_graph=j < len(clock_names) - 1,
+                )
+                grads[c] += (gr.float() / grad_scale * wa).sum(0)
+            del hidden, outs, xi, mask
+
+        # ── Predictions at input and baseline (completeness check) ──────────
+        with torch.no_grad(), torch.autocast(device_type=device.type,
+                                             dtype=torch.float16, enabled=use_amp):
+            hidden, mask = _encode_with_grad(model, g.repeat(2, 1), torch.cat([x, base]))
+            ends = {c: model.heads[c](hidden, key_padding_mask=mask)[0].float()
+                    for c in clock_names}
+
+        # ── Accumulate ──────────────────────────────────────────────────────
+        tok = g[0]
+        n_obs.index_add_(0, tok, attributable[0].double())
+        sid = str(ids[0])
+        for c in clock_names:
+            attr = grads[c] * diff * years[c]            # (L,), years
+            sum_abs[c].index_add_(0, tok, attr.abs().double())
+            sum_sgn[c].index_add_(0, tok, attr.double())
+
+            pred_x, pred_b = ends[c][0].item(), ends[c][1].item()
+            delta = (pred_x - pred_b) * years[c]
+            total = float(attr.sum())
+            checks.append({
+                "ID": sid, "clock": c,
+                "pred": to_years(c, pred_x), "pred_baseline": to_years(c, pred_b),
+                "delta": delta, "sum_attr": total,
+                "abs_error": abs(total - delta),
+                "rel_error": abs(total - delta) / max(abs(delta), 1e-6),
+            })
+
+            if per_sample is not None:
+                v = torch.zeros(n_tok, dtype=torch.float32, device=device)
+                v.index_add_(0, tok, attr)
+                per_sample[c].append(v[cpg_ids].cpu().numpy())
+
+    # ── Summaries per clock ─────────────────────────────────────────────────
+    names     = cpg_names(vocab)
+    n_o       = n_obs[cpg_ids].cpu().numpy()
+    explained = [all_ids[i] for i in idx]
+    importance = {}
+    for c in clock_names:
+        sa = sum_abs[c][cpg_ids].cpu().numpy()
+        ss = sum_sgn[c][cpg_ids].cpu().numpy()
+        with np.errstate(invalid="ignore", divide="ignore"):
+            df = pd.DataFrame({
+                "mean_abs_attr": np.where(n_o > 0, sa / n_o, np.nan),
+                "mean_attr"    : np.where(n_o > 0, ss / n_o, np.nan),
+                "n_observed"   : n_o.astype(int),
+                "frac_observed": n_o / len(idx),
+            }, index=pd.Index(names, name="CpG"))
+        df["rank"] = df["mean_abs_attr"].rank(ascending=False, method="first")
+        importance[c] = df.sort_values("rank", na_position="last")
+
+    out = {"importance": importance, "checks": pd.DataFrame(checks), "sample_ids": explained}
+    if per_sample is not None:
+        out["per_sample"] = {
+            c: pd.DataFrame(np.stack(v), index=pd.Index(explained, name="ID"), columns=names)
+            for c, v in per_sample.items()
+        }
+
+    if verbose:
+        ck = out["checks"]
+        print("\nCompleteness check (sum of attributions vs prediction difference):")
+        for c in clock_names:
+            sub = ck[ck["clock"] == c]
+            print(f"  {c:<16} median abs error {sub['abs_error'].median():.3f} y  |  "
+                  f"median rel error {sub['rel_error'].median():.1%}")
+    return out
+
+
+def top_cpgs_table(importance, top_k=20, min_frac_observed=0.5):
+    """
+    Side-by-side table of the top_k CpGs per clock (probe name and mean |IG|),
+    ignoring CpGs observed in fewer than min_frac_observed of the samples.
+    """
+    cols = {}
+    for c, df in importance.items():
+        top = df[df["frac_observed"] >= min_frac_observed].nsmallest(top_k, "rank")
+        cols[(c, "CpG")]           = top.index.to_list()
+        cols[(c, "mean_abs_attr")] = top["mean_abs_attr"].round(4).to_list()
+        cols[(c, "mean_attr")]     = top["mean_attr"].round(4).to_list()
+    table = pd.DataFrame(cols)
+    table.index = pd.RangeIndex(1, len(table) + 1, name="rank")
+    return table
+
+
+def clock_cpg_enrichment(importance, clock_cpgs, top_k=500, min_frac_observed=0.5):
+    """
+    Are each head's top_k CpGs enriched for the CpGs of the original clocks?
+
+    clock_cpgs : {reference clock name: iterable of probe IDs}, e.g. the CpGs
+                 with non-zero coefficients in the published Horvath, Hannum
+                 and PhenoAge models.
+
+    Universe = CpGs observed in at least min_frac_observed of the samples.
+    One-sided hypergeometric test for over-representation.
+
+    Returns
+    -------
+    Long DataFrame [head, reference, n_universe, n_reference, top_k, overlap,
+                    expected, fold_enrichment, p_value]
+    """
+    rows = []
+    for head, df in importance.items():
+        universe = df[df["frac_observed"] >= min_frac_observed]
+        top      = set(universe.nsmallest(top_k, "rank").index)
+        N, k     = len(universe), len(top)
+        for ref_name, cpgs in clock_cpgs.items():
+            ref     = set(cpgs) & set(universe.index)
+            K       = len(ref)
+            overlap = len(top & ref)
+            expected = k * K / N if N else np.nan
+            rows.append({
+                "head": head, "reference": ref_name,
+                "n_universe": N, "n_reference": K, "top_k": k,
+                "overlap": overlap, "expected": expected,
+                "fold_enrichment": overlap / expected if expected else np.nan,
+                "p_value": float(stats.hypergeom.sf(overlap - 1, N, K, k)) if K else np.nan,
+            })
+    return pd.DataFrame(rows)
+
+def plot_cpg_enrichment_overview(
+    importance,
+    clock_cpgs,
+    top_k=500,
+    min_frac_observed=0.5,
+    heads=None,
+    references=None,
+    output_path=None,
+):
+    """
+    Two panels from integrated-gradients importance:
+
+      left  : enrichment of each head's top_k CpGs for each original clock's
+              CpGs (colour = log2 fold enrichment; text = fold, overlap and
+              expected overlap, significance stars)
+      right : fraction of top_k CpGs shared between every pair of heads
+
+    How differing clock coverage is handled
+    ---------------------------------------
+    The test universe is the CpGs EpiHydra could use: vocab CpGs observed in
+    >= min_frac_observed of the explained samples. Each original clock's CpG
+    set is intersected with that universe before testing (K = testable clock
+    CpGs), so a clock is never penalised for CpGs outside the 49,158-CpG
+    vocab or missing from the data. The coverage table reports, per clock,
+    published CpGs -> in vocab -> testable, and the column headers show
+    "testable of published".
+
+    Parameters
+    ----------
+    importance : {head: DataFrame} from integrated_gradients_multiclock()['importance']
+    clock_cpgs : {reference clock: iterable of probe IDs (full published list)}
+    heads, references : optional display order
+
+    Returns
+    -------
+    fig, tables with
+      'enrichment'     : long table from clock_cpg_enrichment() + coverage columns
+      'overlap'        : heads × heads, fraction of top_k CpGs shared
+      'coverage'       : per reference clock: n_published, n_in_vocab, n_testable
+      'outside_clocks' : per head, fraction of top_k CpGs in none of the clocks
+    """
+    from matplotlib.patches import Rectangle
+
+    display = {"age": "Chronological", "horvath_age": "Horvath",
+               "hannum_age": "Hannum", "phenoage_age": "PhenoAge",
+               "horvath": "Horvath", "hannum": "Hannum", "phenoage": "PhenoAge"}
+
+    def name(k):
+        return display.get(str(k), display.get(str(k).lower(), _clean(str(k))))
+
+    heads      = list(heads or importance)
+    references = list(references or clock_cpgs)
+    ref_sets   = {r: set(map(str, clock_cpgs[r])) for r in references}
+
+    # ── Universe and coverage (frac_observed is the same for every head) ─────
+    first      = importance[heads[0]]
+    vocab_cpgs = set(first.index)
+    universe   = set(first.index[first["frac_observed"] >= min_frac_observed])
+    coverage = pd.DataFrame([{
+        "reference"  : r,
+        "n_published": len(s),
+        "n_in_vocab" : len(s & vocab_cpgs),
+        "n_testable" : len(s & universe),
+    } for r, s in ref_sets.items()]).set_index("reference")
+
+    # ── Enrichment (hypergeometric, within the universe) ─────────────────────
+    enrichment = clock_cpg_enrichment(
+        {h: importance[h] for h in heads}, ref_sets,
+        top_k=top_k, min_frac_observed=min_frac_observed,
+    ).merge(coverage, left_on="reference", right_index=True)
+
+    # ── Overlap between heads ────────────────────────────────────────────────
+    tops = {
+        h: set(importance[h][importance[h]["frac_observed"] >= min_frac_observed]
+               .nsmallest(top_k, "rank").index)
+        for h in heads
+    }
+    overlap = pd.DataFrame(
+        [[len(tops[a] & tops[b]) / top_k for b in heads] for a in heads],
+        index=pd.Index(heads, name="head"), columns=heads,
+    )
+    all_clock_cpgs = set().union(*ref_sets.values()) if ref_sets else set()
+    outside = pd.Series({h: len(tops[h] - all_clock_cpgs) / top_k for h in heads},
+                        name="frac_top_outside_clocks")
+
+    # ── Matrices for the left panel ──────────────────────────────────────────
+    piv = lambda col: enrichment.pivot(index="head", columns="reference",
+                                       values=col).loc[heads, references]
+    F, O, E, P = piv("fold_enrichment"), piv("overlap"), piv("expected"), piv("p_value")
+
+    def stars(p):
+        return "***" if p < 1e-3 else "**" if p < 1e-2 else "*" if p < 0.05 else ""
+
+    # ── Geometry (mm) ────────────────────────────────────────────────────────
+    nh, nr = len(heads), len(references)
+    CW_A, CW_B, CH = 15, 11, 7
+    LEFT, GAP, TOP, BOTTOM = 20, 22, 14, 4
+    W = LEFT + nr * CW_A + GAP + max(nh - 1, 1) * CW_B + 4
+    H = TOP + nh * CH + BOTTOM
+
+    def text_color(rgba):
+        return "white" if 0.299 * rgba[0] + 0.587 * rgba[1] + 0.114 * rgba[2] < 0.5 else "#222222"
+
+    with plt.rc_context(_NM_RC):
+        fig = plt.figure(figsize=(W * _MM, H * _MM))
+
+        # ---- left: enrichment -------------------------------------------------
+        ax_a = fig.add_axes([LEFT / W, BOTTOM / H, nr * CW_A / W, nh * CH / H])
+        logf = np.log2(F.to_numpy(dtype=float))
+        vmax = max(1.0, np.nanmax(logf)) if np.isfinite(logf).any() else 1.0
+        cm_a, norm_a = mpl.colormaps["Reds"], mpl.colors.Normalize(0, vmax)
+
+        for i, h in enumerate(heads):
+            for j, r in enumerate(references):
+                f = F.loc[h, r]
+                if not np.isfinite(f):
+                    ax_a.add_patch(Rectangle((j, i), 1, 1, fc="#F2F2F2", ec="white", lw=0.6))
+                    continue
+                face = cm_a(norm_a(np.clip(np.log2(max(f, 1e-9)), 0, vmax)))
+                tc = text_color(face)
+                ax_a.add_patch(Rectangle((j, i), 1, 1, fc=face, ec="white", lw=0.6))
+                ax_a.text(j + 0.5, i + 0.36, f"{f:.1f}×{stars(P.loc[h, r])}",
+                          ha="center", va="center", fontsize=5.5,
+                          fontweight="bold", color=tc)
+                ax_a.text(j + 0.5, i + 0.74, f"{int(O.loc[h, r])} ({E.loc[h, r]:.1f})",
+                          ha="center", va="center", fontsize=4.5, color=tc)
+
+        for j, r in enumerate(references):
+            c = coverage.loc[r]
+            ax_a.text(j + 0.5, -0.12, f"{name(r)}\n{c.n_testable} of {c.n_published}",
+                      ha="center", va="bottom", fontsize=5.5, linespacing=1.15)
+        ax_a.set_xlim(0, nr); ax_a.set_ylim(nh, 0)
+        ax_a.set_xticks([])
+        ax_a.set_yticks(np.arange(nh) + 0.5, [name(h) for h in heads])
+        ax_a.tick_params(axis="y", length=0, pad=2)
+        for s in ax_a.spines.values():
+            s.set_visible(False)
+        ax_a.set_title(f"Original clock CpGs in each head's top {top_k}",
+                       loc="left", pad=16, fontsize=6.5)
+
+        # ---- right: overlap between heads (lower triangle) -------------------
+        if nh > 1:
+            ax_b = fig.add_axes([(LEFT + nr * CW_A + GAP) / W, (BOTTOM + CH) / H,
+                                 (nh - 1) * CW_B / W, (nh - 1) * CH / H])
+            cm_b, norm_b = mpl.colormaps["Blues"], mpl.colors.Normalize(0, 1)
+            for i, a in enumerate(heads[1:]):
+                for j, b in enumerate(heads[:-1]):
+                    if j > i:
+                        continue
+                    v = overlap.loc[a, b]
+                    face = cm_b(norm_b(v))
+                    ax_b.add_patch(Rectangle((j, i), 1, 1, fc=face, ec="white", lw=0.6))
+                    ax_b.text(j + 0.5, i + 0.5, f"{v:.0%}", ha="center", va="center",
+                              fontsize=5.5, color=text_color(face))
+            for j, b in enumerate(heads[:-1]):
+                ax_b.text(j + 0.5, -0.12, name(b), ha="center", va="bottom",
+                          fontsize=5.5, rotation=30, rotation_mode="anchor")
+            ax_b.set_xlim(0, nh - 1); ax_b.set_ylim(nh - 1, 0)
+            ax_b.set_xticks([])
+            ax_b.set_yticks(np.arange(nh - 1) + 0.5, [name(h) for h in heads[1:]])
+            ax_b.tick_params(axis="y", length=0, pad=2)
+            for s in ax_b.spines.values():
+                s.set_visible(False)
+            ax_b.set_title(f"Shared top-{top_k} CpGs between heads",
+                           loc="left", pad=16 + CH * 0, fontsize=6.5)
+
+    if output_path is not None:
+        fig.savefig(output_path)
+        print(f"saved {output_path}")
+
+    tables = {"enrichment": enrichment, "overlap": overlap,
+              "coverage": coverage, "outside_clocks": outside}
+    return fig, tables
+
+def plot_cpg_importance(
+    importance,
+    clock_cpgs=None,
+    heads=None,
+    references=None,
+    top_k=500,
+    min_frac_observed=0.5,
+    output_path=None,
+):
+    """
+    CpG importance per clock head: CpGs in no original clock vs the CpGs of
+    each original clock, one panel per head.
+
+    Boxes = median and IQR, whiskers = 5th–95th percentile; clock CpGs are
+    also shown as points. The dotted line is the importance of the top_k-th
+    CpG, so anything above it is in that head's top_k.
+
+    Parameters
+    ----------
+    importance : {head: DataFrame} from integrated_gradients_multiclock()['importance']
+    clock_cpgs : {reference clock: iterable of probe IDs}; None = no clock groups
+    heads, references : optional display order
+    top_k      : rank cut-off drawn as the dotted line
+    min_frac_observed : CpGs observed in fewer explained samples are left out
+
+    Returns
+    -------
+    fig, summary — per head × CpG group: n, median importance, fraction of the
+    group in the top_k, and that group's share of the top_k. CpGs in several
+    clocks are assigned to the first clock in `references`.
+    """
+    display = {"age": "Chronological", "horvath_age": "Horvath",
+               "hannum_age": "Hannum", "phenoage_age": "PhenoAge",
+               "horvath": "Horvath", "hannum": "Hannum", "phenoage": "PhenoAge"}
+    colors  = {"Chronological": "#4D4D4D", "Horvath": "#0072B2",
+               "Hannum": "#009E73", "PhenoAge": "#CC79A7"}
+    NONE, GREY = "No clock", "#BBBBBB"
+
+    def name(k):
+        return display.get(str(k), display.get(str(k).lower(), _clean(str(k))))
+
+    heads      = list(heads or importance)
+    clock_cpgs = clock_cpgs or {}
+    references = list(references or clock_cpgs)
+    ref_sets   = {name(r): set(map(str, clock_cpgs[r])) for r in references}
+    groups     = [NONE] + list(ref_sets)
+
+    # ── Per head: sorted importance and clock membership ────────────────────
+    ranked, member = {}, {}
+    for h in heads:
+        df = importance[h]
+        v  = (df.loc[df["frac_observed"] >= min_frac_observed, "mean_abs_attr"]
+                .dropna().sort_values(ascending=False))
+        lab = pd.Series(NONE, index=v.index)
+        for g in reversed(list(ref_sets)):                # first reference wins
+            lab[v.index.isin(ref_sets[g])] = g
+        ranked[h], member[h] = v, lab
+
+    # ── Summary ─────────────────────────────────────────────────────────────
+    rows = []
+    for h in heads:
+        v, lab = ranked[h], member[h]
+        in_top = pd.Series(np.arange(1, len(v) + 1) <= top_k, index=v.index)
+        for g in groups:
+            sel = lab == g
+            rows.append({"head": h, "group": g, "n": int(sel.sum()),
+                         "median_importance": float(v[sel].median()) if sel.any() else np.nan,
+                         "frac_in_top_k": float(in_top[sel].mean()) if sel.any() else np.nan,
+                         "share_of_top_k": float((in_top & sel).sum() / min(top_k, len(v)))})
+    summary = pd.DataFrame(rows)
+
+    # ── Geometry (mm) ───────────────────────────────────────────────────────
+    n = len(heads)
+    COL, AX_W, AX_H = 42, 32, 34
+    LEFT, TOP, BOTTOM = 14, 7, 14
+    W = LEFT + COL * (n - 1) + AX_W + 4
+    H = TOP + AX_H + BOTTOM
+
+    all_vals = np.concatenate([ranked[h].to_numpy() for h in heads])
+    all_vals = all_vals[all_vals > 0]
+    ylim = (all_vals.min() * 0.8, all_vals.max() * 1.6) if all_vals.size else (1e-4, 1)
+
+    with plt.rc_context(_NM_RC):
+        fig = plt.figure(figsize=(W * _MM, H * _MM))
+        axes = []
+
+        for c, h in enumerate(heads):
+            v, lab = ranked[h], member[h]
+            ax = fig.add_axes([(LEFT + c * COL) / W, BOTTOM / H, AX_W / W, AX_H / H])
+            axes.append(ax)
+
+            for i, g in enumerate(groups):
+                d = v[lab == g].to_numpy()
+                if d.size == 0:
+                    continue
+                col = GREY if g == NONE else colors.get(g, "#222222")
+                bp = ax.boxplot(d, positions=[i], widths=0.55, whis=(5, 95),
+                                showfliers=False, patch_artist=True,
+                                medianprops=dict(color="#1A1A1A", lw=0.8),
+                                boxprops=dict(lw=0.5, edgecolor="#1A1A1A"),
+                                whiskerprops=dict(lw=0.5, color="#1A1A1A"),
+                                capprops=dict(lw=0.5, color="#1A1A1A"))
+                bp["boxes"][0].set_facecolor(col)
+                bp["boxes"][0].set_alpha(0.45 if g == NONE else 0.35)
+                if g != NONE:
+                    jit = np.random.default_rng(i).uniform(-0.18, 0.18, d.size)
+                    ax.scatter(i + jit, d, s=1.5, lw=0, color=col, alpha=0.8,
+                               zorder=3, rasterized=True)
+
+            if len(v) >= top_k:
+                ax.axhline(v.iloc[top_k - 1], color="#555555", ls=":", lw=0.5, zorder=0)
+            ax.set_yscale("log"); ax.set_ylim(ylim)
+            ax.set_xticks(range(len(groups)), groups, rotation=30, ha="right")
+            ax.tick_params(axis="x", length=0)
+            ax.set_xlim(-0.6, len(groups) - 0.4)
+            ax.set_title(name(h), color=colors.get(name(h), "#222222"),
+                         fontweight="bold", pad=3)
+
+        axes[0].set_ylabel("Mean |attribution| (years)")
+        for a in axes[1:]:
+            a.set_yticklabels([], minor=True)
+            a.set_yticklabels([])
+
+    if output_path is not None:
+        fig.savefig(output_path)
+        print(f"saved {output_path}")
+
+    return fig, summary
+
+def plot_top_cpgs(
+    importance,
+    heads=("age",),
+    top_n=20,
+    clock_cpgs=None,
+    gene_names=None,
+    min_frac_observed=0.5,
+    output_path=None,
+):
+    """
+    Horizontal bar plot of the top_n most important CpGs, one panel per head.
+
+    Bar length = mean |attribution| (years). Bar colour = the original clock
+    the CpG belongs to (grey = in no clock). The sign next to each bar is the
+    direction of the mean signed attribution: '+' means higher methylation
+    than the baseline raises predicted age on average, '–' lowers it.
+
+    Parameters
+    ----------
+    importance : {head: DataFrame} from integrated_gradients_multiclock()['importance']
+    heads      : heads to show, e.g. ("age",) or ("age", "horvath_age", ...)
+    top_n      : CpGs per panel
+    clock_cpgs : optional {reference clock: iterable of probe IDs} for colouring;
+                 CpGs in several clocks take the first clock's colour
+    gene_names : optional {probe ID: gene symbol}; shown as "cg… (GENE)"
+    min_frac_observed : skip CpGs observed in fewer of the explained samples
+
+    Returns
+    -------
+    fig, table (head, rank, CpG, gene, mean_abs_attr, mean_attr, clock)
+    """
+    display = {"age": "Chronological age", "horvath_age": "Horvath",
+               "hannum_age": "Hannum", "phenoage_age": "PhenoAge",
+               "horvath": "Horvath", "hannum": "Hannum", "phenoage": "PhenoAge"}
+    colors  = {"Horvath": "#0072B2", "Hannum": "#009E73", "PhenoAge": "#CC79A7"}
+    NONE, GREY = "No clock", "#BBBBBB"
+
+    def name(k):
+        return display.get(str(k), display.get(str(k).lower(), _clean(str(k))))
+
+    heads      = list(heads)
+    ref_sets   = {name(r): set(map(str, s)) for r, s in (clock_cpgs or {}).items()}
+    gene_names = gene_names or {}
+
+    # ── Top CpGs per head ────────────────────────────────────────────────────
+    rows = []
+    for h in heads:
+        df  = importance[h]
+        top = (df[df["frac_observed"] >= min_frac_observed]
+               .dropna(subset=["mean_abs_attr"])
+               .nlargest(top_n, "mean_abs_attr"))
+        for r, (cpg, row) in enumerate(top.iterrows(), start=1):
+            clock = next((g for g, s in ref_sets.items() if cpg in s), NONE)
+            rows.append({"head": h, "rank": r, "CpG": cpg,
+                         "gene": gene_names.get(cpg, ""),
+                         "mean_abs_attr": row["mean_abs_attr"],
+                         "mean_attr": row["mean_attr"], "clock": clock})
+    table = pd.DataFrame(rows)
+
+    # ── Geometry (mm) ────────────────────────────────────────────────────────
+    n = len(heads)
+    BAR_H = 2.6
+    LABEL_W = 24 if gene_names else 17          # room for the CpG labels
+    AX_W, GAP = 26, 6
+    TOP, BOTTOM = 8, 10
+    COL = LABEL_W + AX_W + GAP
+    W = COL * n - GAP + 4
+    H = TOP + top_n * BAR_H + BOTTOM
+    xmax = table["mean_abs_attr"].max() * 1.18 if len(table) else 1
+
+    with plt.rc_context(_NM_RC):
+        fig = plt.figure(figsize=(W * _MM, H * _MM))
+        for c, h in enumerate(heads):
+            sub = table[table["head"] == h]
+            ax = fig.add_axes([(c * COL + LABEL_W) / W, BOTTOM / H,
+                               AX_W / W, top_n * BAR_H / H])
+            y = np.arange(len(sub))
+            ax.barh(y, sub["mean_abs_attr"], height=0.75,
+                    color=[colors.get(k, GREY) for k in sub["clock"]],
+                    edgecolor="none")
+            for yi, (v, s) in enumerate(zip(sub["mean_abs_attr"], sub["mean_attr"])):
+                ax.text(v + xmax * 0.02, yi, "+" if s >= 0 else "–",
+                        va="center", ha="left", fontsize=5, color="#555555")
+
+            labels = [f"{cpg} ({g})" if g else cpg
+                      for cpg, g in zip(sub["CpG"], sub["gene"])]
+            ax.set_yticks(y, labels, fontsize=5)
+            ax.set_ylim(top_n - 0.5, -0.5)              # rank 1 at the top
+            ax.set_xlim(0, xmax)
+            ax.tick_params(axis="y", length=0, pad=1.5)
+            ax.set_xlabel("Mean |attribution| (years)")
+            ax.set_title(name(h), loc="left", fontweight="bold", pad=3,
+                         color={"Chronological age": "#4D4D4D", **colors}.get(name(h), "#222222"))
+
+        if ref_sets:
+            from matplotlib.patches import Patch
+            present = [g for g in list(ref_sets) + [NONE] if g in set(table["clock"])]
+            fig.legend(handles=[Patch(color=colors.get(g, GREY),
+                                      label=f"{g} CpG" if g != NONE else "In no clock")
+                                for g in present],
+                       frameon=False, loc="upper right", bbox_to_anchor=(1.0, 1.0),
+                       ncol=len(present), fontsize=5, handlelength=1.0,
+                       columnspacing=0.8, handletextpad=0.4)
+
+    if output_path is not None:
+        fig.savefig(output_path)
+        print(f"saved {output_path}")
+
+    return fig, table
+
+# Sequential blues for 1–4 heads (RdBu ramp, includes _SCATTER_FACE)
+_HEAD_COLS = ["#92C5DE", "#4393C3", _SCATTER_FACE, "#053061"]
+
+
+def plot_benchmark(bench, metric="total", ax=None, show_linear=True,
+                   title="Inference time", save_path=None, formats=("svg",)):
+    """
+    Log–log plot of inference time vs number of samples, one line per head count.
+
+    bench  : DataFrame from benchmark_multiclock
+    metric : "total" (end-to-end) or "forward" (model call only)
+    ax     : existing axes to draw into (e.g. one panel of a multi-panel figure);
+             if None, a single 60 × 60 mm panel with 42 × 42 mm axes is created
+    """
+    col = f"{metric}_median_s"
+    table = bench.pivot(index="samples", columns="heads", values=col).sort_index()
+
+    with plt.rc_context({**_NM_RC, "mathtext.default": "regular"}):
+        if ax is None:
+            fig = plt.figure(figsize=(_PANEL_MM * _MM, _PANEL_MM * _MM))
+            ax = fig.add_axes([_LEFT_MM / _PANEL_MM, _BOTTOM_MM / _PANEL_MM,
+                               _AX_MM / _PANEL_MM, _AX_MM / _PANEL_MM])
+        else:
+            fig = ax.figure
+
+        for i, k in enumerate(table.columns):
+            ax.plot(table.index, table[k], color=_HEAD_COLS[i % len(_HEAD_COLS)],
+                    marker="o", ms=2, mew=0, label=str(k), zorder=3)
+
+        if show_linear:
+            # Ideal linear scaling, anchored at the largest-n point of the max-head line
+            n_max = table.index.max()
+            t_max = table[table.columns.max()].loc[n_max]
+            n = table.index.values
+            ax.plot(n, t_max * n / n_max, ls=(0, (3, 2)), lw=0.5,
+                    color=_REG_COL, label="Linear", zorder=2)
+
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.xaxis.set_major_locator(LogLocator(base=10, numticks=10))
+        ax.yaxis.set_major_locator(LogLocator(base=10, numticks=10))
+        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:,.0f}"))
+        ax.xaxis.set_minor_formatter(NullFormatter())
+        ax.tick_params(which="minor", width=0.4, length=1.2)
+
+        ax.set_xlabel("Samples (n)")
+        ax.set_ylabel("Inference time (s)")
+        if title:
+            ax.set_title(title, loc="left", pad=4)
+
+        ax.legend(title="Heads", frameon=False, loc="upper left",
+                  handlelength=1.6, handletextpad=0.4, borderaxespad=0.2,
+                  labelspacing=0.3, title_fontsize=5.5)
+
+        _save(fig, save_path, formats)
+    return fig, ax
+
+    def plot_clock_scaling(bench, n=1000, metric="total", ax=None,
+                           title="Cost per added clock", save_path=None, formats=("svg",)):
+        col = f"{metric}_median_s"
+        sub = bench[bench["samples"] == n].sort_values("heads")
+        k   = sub["heads"].values
+        t1  = sub.loc[sub["heads"] == 1, col].item()
+    
+        with plt.rc_context({**_NM_RC, "mathtext.default": "regular"}):
+            if ax is None:
+                fig = plt.figure(figsize=(_PANEL_MM * _MM, _PANEL_MM * _MM))
+                ax = fig.add_axes([_LEFT_MM / _PANEL_MM, _BOTTOM_MM / _PANEL_MM,
+                                   _AX_MM / _PANEL_MM, _AX_MM / _PANEL_MM])
+            else:
+                fig = ax.figure
+    
+            ax.plot(k, sub[col], color=_SCATTER_FACE, marker="o", ms=2, mew=0,
+                    label="Shared backbone (measured)", zorder=3)
+            ax.plot(k, t1 * k, color=_IDENTITY_COL, marker="o", ms=2, mew=0,
+                    ls=(0, (3, 2)), label="Separate models (projected)", zorder=2)
+    
+            ax.set_xscale("log", base=2); ax.set_yscale("log")
+            ax.set_xticks(k); ax.set_xticklabels([str(v) for v in k])
+            ax.xaxis.set_minor_formatter(NullFormatter())
+            ax.yaxis.set_major_locator(LogLocator(base=10, numticks=10))
+            ax.set_xlabel("Clocks (n)")
+            ax.set_ylabel(f"Inference time, {n:,} samples (s)")
+            if title:
+                ax.set_title(title, loc="left", pad=4)
+            ax.legend(frameon=False, loc="upper left", handlelength=1.6,
+                      handletextpad=0.4, borderaxespad=0.2, labelspacing=0.3)
+            _save(fig, save_path, formats)
+        return fig, ax

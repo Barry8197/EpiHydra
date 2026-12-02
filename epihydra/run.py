@@ -354,10 +354,10 @@ def main():
 
     if args.head_type == "probe":
         age_model.head = LinearProbeHead(pretrain_config["layer_size"]).to(device)
-        init_head_from_ridge(age_model, train_loader, scaler, device, pad_id)
-        recalibrate_bn(age_model, train_loader, device)
-        probe_mae, *_ = evaluate(age_model, valid_loader, scaler, device)
-        print(f"Head initialised from ridge probe | valid MAE {probe_mae:.2f} yrs")
+        # init_head_from_ridge(age_model, train_loader, scaler, device, pad_id)
+        # recalibrate_bn(age_model, train_loader, device)
+        # probe_mae, *_ = evaluate(age_model, valid_loader, scaler, device)
+        # print(f"Head initialised from ridge probe | valid MAE {probe_mae:.2f} yrs")
 
     config = LoraConfig(
         r=args.lora_r,                              
