@@ -3,7 +3,7 @@
 **Robust multi-clock epigenetic age estimation via foundation model adaptation**
 
 [![Paper](https://img.shields.io/badge/paper-in%20preparation-lightgrey)](#citation)
-[![Zenodo](https://img.shields.io/badge/Zenodo-DOI%20pending-blue)](#data-and-model-weights)
+[![Data DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.XXXXXXX.svg)](https://doi.org/10.5281/zenodo.XXXXXXX)
 [![Python](https://img.shields.io/badge/python-3.11-blue)](#installation)
 
 EpiHydra estimates multiple epigenetic clocks from a single shared deep-learning
@@ -101,30 +101,47 @@ cd EpiHydra
 conda create -n epihydra python=3.11
 conda activate epihydra
 
-# PyTorch: pick the build for your CUDA version from https://pytorch.org
-pip install torch
+# 1. PyTorch 2.2: pick the build for your CUDA version from https://pytorch.org
+#    (the paper used torch 2.2.2 with CUDA 12.1)
+pip install torch==2.2.2 --index-url https://download.pytorch.org/whl/cu121
 
-# MethylGPT backbone (see its repository for its own requirements)
-pip install methylgpt
-
-# EpiHydra and analysis dependencies
+# 2. EpiHydra and its dependencies (pinned versions in pyproject.toml / requirements.txt)
 pip install -e .
-pip install peft numpy pandas scipy scikit-learn statsmodels \
-            matplotlib seaborn tables tqdm pyaging
+
+# Optional: PC-clock comparisons (pyaging)
+pip install -e ".[pcclocks]"
 ```
 
-`tables` (PyTables) is needed to read the HDF5 data release, and `pyaging` is
-needed only for the PC-clock comparisons.
+To recreate the exact environment used for the paper, use the `environment.yml`
+from the [Zenodo record](https://doi.org/10.5281/zenodo.XXXXXXX):
+`conda env create -f environment.yml`.
 
 ---
 
 ## Data and model weights
 
-All released files are archived on Zenodo: **doi:[DOI]**.
+Trained weights and processed data are archived on Zenodo:
+**[10.5281/zenodo.XXXXXXX](https://doi.org/10.5281/zenodo.XXXXXXX)**.
+The code of each release is archived separately via Zenodo's GitHub integration.
 
-### EpiHydra model weights (Zenodo)
+| Zenodo file | Contents |
+|---|---|
+| `epihydra_model.zip` | Trained EpiHydra model (unzips to `epihydra_model/`) |
+| `combined_train.h5` | Training data (7 GEO cohorts; split 70/15/15 into train/validation/test during training) |
+| `combined_test.h5` | Independent test set: GSE84727 (450K) and GSE179325 (EPIC v1), 1,239 samples |
+| `GSE213478.h5` | Multi-tissue EPIC dataset (9 tissues) for the tissue analysis |
+| `GSE67751.h5` | Public HIV dataset to run the clinical-application workflow in place of the SHCS cohort |
+| `cpg_list.csv` | The 49,156 CpGs used as model input |
+| `environment.yml`, `requirements.txt` | Software environment used for the paper |
 
-A trained model is one folder:
+```bash
+# Download from the Zenodo record, then:
+unzip epihydra_model.zip
+```
+
+### EpiHydra model weights
+
+`epihydra_model.zip` unpacks to one folder, passed to the code as `epihydra_path`:
 
 ```
 epihydra_model/
@@ -152,17 +169,11 @@ methylgpt/medium/
 MethylGPT is distributed by its authors under its own licence; please cite their
 work (see [Citation](#citation)).
 
-### Methylation data (Zenodo, HDF5)
+### Methylation data (HDF5)
 
-Processed β-value matrices for all public datasets are provided as HDF5 files,
-each holding a CpG × sample `cpg` table and a sample `meta` table:
-
-| File | Contents |
-|---|---|
-| `combined_train.h5` | Training data (7 GEO cohorts; split 70/15/15 into train/validation/test during training) |
-| `combined_test.h5` | Independent test set: GSE84727 (450K) and GSE179325 (EPIC v1), 1,239 samples |
-| `GSE213478.h5` | Multi-tissue EPIC dataset (9 tissues) for the tissue analysis |
-| `GSE67751.h5` | Public HIV dataset to run the clinical-application workflow in place of the SHCS cohort |
+Each `.h5` file holds a CpG × sample `cpg` table (β-values, missing = NaN) and a
+sample `meta` table (sample `ID`, `age` and dataset-specific columns such as
+`tissue`):
 
 ```python
 import pandas as pd
