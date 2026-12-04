@@ -1987,8 +1987,8 @@ class GrimAgeAdapter:
 
 def run_all_clocks(
     datasets: Union[Dict[str, pd.DataFrame], List[pd.DataFrame]],
-    save_path: Optional[Union[str, Path]] = None, 
     clocks: Union[List[Any], Dict[str, Any]],
+    save_path: Optional[Union[str, Path]] = None, 
     *,
     chron_ages: Optional[Dict[str, pd.Series]] = None,
     impute_missing: bool = True,

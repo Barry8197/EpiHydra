@@ -16,6 +16,17 @@ same handling of missing data.
 This repository contains the code to train and evaluate EpiHydra and to
 reproduce the analyses and figures of the accompanying paper.
 
+![EpiHydra overview](docs/Fig1_EpiHydra.png)
+
+<sub>**a**, Existing epigenetic clocks are linear models on clock-specific CpG sets:
+every CpG is required and missing values must be imputed. **b**, EpiHydra passes
+the β-values of 49,156 CpGs to the pretrained MethylGPT transformer encoder,
+adapted with LoRA, with missing CpGs masked rather than imputed; the resulting CpG
+embeddings feed clock-specific heads (attention pooling + MLP). **c**, Two-stage
+training: LoRA and a chronological-age head first (Stage 1), then one new head per
+clock with the encoder and LoRA frozen (Stage 2). **d**, Missingness benchmark:
+CpGs removed at random or highest-variance first.</sub>
+
 ---
 
 ## Contents
@@ -238,7 +249,7 @@ system.
 
 | Notebook | Analysis |
 |---|---|
-| `03_batch_correction.ipynb` | Aligns all datasets to the MethylGPT CpG set; dataset and tissue PCAs (Supplementary Figs 1–2) |
+| `03_data_preparation.ipynb` | Aligns all datasets to the MethylGPT CpG set; dataset and tissue PCAs (Supplementary Figs 1–2) |
 | `04_convert_to_h5df.ipynb` | Converts the processed datasets to the HDF5 release format |
 | `07_ComparativeAnalysis.ipynb` | EpiHydra vs linear and PC clocks under random and systematic missingness (Fig. 3) |
 | `08_ComparativeChronAgeModel.ipynb` | EpiHydra vs the linear Horvath clock, scored against chronological age |
@@ -278,12 +289,15 @@ subject to the licences and terms of their original sources.
 
 ## Contact
 
-**Barry Ryan**, Scientist, Fellay Group
-School of Life Sciences, École Polytechnique Fédérale de Lausanne (EPFL)
-AAB 2 19, Station 19, 1015 Lausanne, Switzerland
+**Barry Ryan**<br>
+Scientist, Fellay Group<br>
+School of Life Sciences<br>
+École Polytechnique Fédérale de Lausanne (EPFL)<br>
+AAB 2 19, Station 19<br>
+1015 Lausanne, Switzerland
 
 - Email: [barry.ryan@epfl.ch](mailto:barry.ryan@epfl.ch)
-- Lab: [fellay-lab.epfl.ch](https://fellay-lab.epfl.ch)
+- Lab: https://fellay-lab.epfl.ch
 - Website: [barry8197.github.io/barryryan](https://barry8197.github.io/barryryan/)
 
 Questions and bug reports are welcome as [GitHub issues](https://github.com/Barry8197/EpiHydra/issues).
