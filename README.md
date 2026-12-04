@@ -3,7 +3,7 @@
 **Robust multi-clock epigenetic age estimation via foundation model adaptation**
 
 [![Paper](https://img.shields.io/badge/paper-in%20preparation-lightgrey)](#citation)
-[![Data DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24833972.svg)](https://doi.org/10.5281/zenodo.24833972)
+[![Data DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24834718.svg)](https://doi.org/10.5281/zenodo.24834718)
 [![Python](https://img.shields.io/badge/python-3.11-blue)](#installation)
 
 EpiHydra estimates multiple epigenetic clocks from a single shared deep-learning
@@ -113,7 +113,7 @@ pip install -e ".[pcclocks]"
 ```
 
 To recreate the exact environment used for the paper, use the `environment.yml`
-from the [Zenodo record](https://doi.org/10.5281/zenodo.24833972):
+from the [Zenodo record](https://doi.org/10.5281/zenodo.24834718):
 `conda env create -f environment.yml`.
 
 ---
@@ -121,7 +121,7 @@ from the [Zenodo record](https://doi.org/10.5281/zenodo.24833972):
 ## Data and model weights
 
 Trained weights and processed data are archived on Zenodo:
-**[10.5281/zenodo.XXXXXXX](https://doi.org/10.5281/zenodo.24833972)**.
+**[10.5281/zenodo.XXXXXXX](https://doi.org/10.5281/zenodo.24834718)**.
 The code of each release is archived separately via Zenodo's GitHub integration.
 
 | Zenodo file | Contents |
