@@ -121,7 +121,7 @@ from the [Zenodo record](https://doi.org/10.5281/zenodo.24833972):
 ## Data and model weights
 
 Trained weights and processed data are archived on Zenodo:
-**[10.5281/zenodo.XXXXXXX](https://doi.org/10.5281/zenodo.24833972)**.
+**[10.5281/zenodo.24833972](https://doi.org/10.5281/zenodo.24833972)**.
 The code of each release is archived separately via Zenodo's GitHub integration.
 
 | Zenodo file | Contents |
