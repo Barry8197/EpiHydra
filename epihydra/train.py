@@ -577,11 +577,11 @@ def train_one_epoch(model, loader, optimizer, criterion, scaler_amp, device, cli
         masked_vals = masked_vals.to(device)
         ages_norm   = ages_norm.to(device).squeeze()
 
+        optimizer.zero_grad()
         with torch.cuda.amp.autocast():
             pred = model(gene_ids, masked_vals)
             loss = criterion(pred, ages_norm)
 
-        optimizer.zero_grad()
         scaler_amp.scale(loss).backward()
         scaler_amp.unscale_(optimizer)
         torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad)

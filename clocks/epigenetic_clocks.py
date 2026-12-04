@@ -1987,7 +1987,7 @@ class GrimAgeAdapter:
 
 def run_all_clocks(
     datasets: Union[Dict[str, pd.DataFrame], List[pd.DataFrame]],
-    save_path: Union[str, Path],
+    save_path: Optional[Union[str, Path]] = None, 
     clocks: Union[List[Any], Dict[str, Any]],
     *,
     chron_ages: Optional[Dict[str, pd.Series]] = None,
@@ -2267,10 +2267,11 @@ def run_all_clocks(
                 )
 
         # ── 2e. Save ────────────────────────────────────────────────
-        out_dir = save_path / dataset_name
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / "age_predictions.csv"
-        age_matrix.to_csv(out_path)
+        if save_path is not None : 
+            out_dir = save_path / dataset_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = out_dir / "age_predictions.csv"
+            age_matrix.to_csv(out_path)
 
         results[dataset_name] = age_matrix
 
