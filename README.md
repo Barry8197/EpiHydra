@@ -107,9 +107,6 @@ pip install torch==2.2.2 --index-url https://download.pytorch.org/whl/cu121
 
 # 2. EpiHydra and its dependencies (pinned versions in pyproject.toml / requirements.txt)
 pip install -e .
-
-# Optional: PC-clock comparisons (pyaging)
-pip install -e ".[pcclocks]"
 ```
 
 To recreate the exact environment used for the paper, use the `environment.yml`
